@@ -50,8 +50,8 @@ add_llvm_component_library(LLVMipo
   SCCP.cpp
   StripDeadPrototypes.cpp
   StripSymbols.cpp
-  TULocalDevirt.cpp
   ThinLTOBitcodeWriter.cpp
+  TULocalDevirt.cpp
   WholeProgramDevirt.cpp
 
   ADDITIONAL_HEADER_DIRS

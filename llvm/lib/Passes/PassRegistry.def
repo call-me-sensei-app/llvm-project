@@ -188,10 +188,10 @@ MODULE_PASS("strip-dead-cg-profile", StripDeadCGProfilePass())
 MODULE_PASS("trigger-crash-module", TriggerCrashModulePass())
 MODULE_PASS("trigger-verifier-error", TriggerVerifierErrorPass())
 MODULE_PASS("tsan-module", ModuleThreadSanitizerPass())
+MODULE_PASS("tu-local-devirt", TULocalDevirtPass())
 MODULE_PASS("tysan", TypeSanitizerPass())
 MODULE_PASS("verify", VerifierPass())
 MODULE_PASS("view-callgraph", CallGraphViewerPass())
-MODULE_PASS("tu-local-devirt", TULocalDevirtPass())
 MODULE_PASS("wholeprogramdevirt", WholeProgramDevirtPass())
 #undef MODULE_PASS
 
