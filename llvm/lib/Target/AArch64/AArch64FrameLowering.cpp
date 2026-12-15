@@ -2881,10 +2881,6 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
       alignTo(ZPRCSStackSize + PPRCSStackSize + SVELocals, 16);
   bool CanEliminateFrame = (SavedRegs.count() == 0) && !SVEStackSize;
 
-  // The CSR spill slots have not been allocated yet, so estimateStackSize
-  // won't include them.
-  unsigned EstimatedStackSizeLimit = estimateRSStackSizeLimit(MF);
-
   // We may address some of the stack above the canonical frame address, either
   // for our own arguments or during a call. Include that in calculating whether
   // we have complicated addressing concerns.
@@ -2895,9 +2891,16 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
       CalleeStackUsed = FixedOff;
   }
 
-  // Conservatively always assume BigStack when there are SVE spills.
-  bool BigStack = SVEStackSize || (EstimatedStackSize + CSStackSize +
-                                   CalleeStackUsed) > EstimatedStackSizeLimit;
+  // The CSR spill slots have not been allocated yet, so estimateStackSize
+  // won't include them.
+  uint64_t StackSize = EstimatedStackSize + CSStackSize + CalleeStackUsed;
+
+  // Conservatively always assume BigStack when there are SVE spills. The limit
+  // computed by estimateRSStackSizeLimit is either 0 or
+  // DefaultSafeSPDisplacement, so only scan the function for it when the
+  // outcome depends on it: the scan visits every instruction.
+  bool BigStack = SVEStackSize || StackSize > DefaultSafeSPDisplacement ||
+                  (StackSize != 0 && StackSize > estimateRSStackSizeLimit(MF));
   if (BigStack || !CanEliminateFrame || RegInfo->cannotEliminateFrame(MF))
     AFI->setHasStackFrame(true);
 
