@@ -61,8 +61,10 @@ std::optional<StringRef> resolveDylibPath(llvm::StringRef path);
 
 DylibFile *loadDylib(llvm::MemoryBufferRef mbref, DylibFile *umbrella = nullptr,
                      bool isBundleLoader = false,
-                     bool explicitlyLinked = false);
+                     bool explicitlyLinked = false,
+                     bool onlyExistingInSymtab = false);
 void resetLoadedDylibs();
+void populateDeferredDylibSymbols();
 
 // Search for all possible combinations of `{root}/{name}.{extension}`.
 // If \p extensions are not specified, then just search for `{root}/{name}`.
@@ -87,6 +89,7 @@ llvm::MachO::PlatformType removeSimulator(llvm::MachO::PlatformType platform);
 class DependencyTracker {
 public:
   explicit DependencyTracker(llvm::StringRef path);
+  bool isActive() const { return active; }
 
   // Adds the given path to the set of not-found files.
   inline void logFileNotFound(const Twine &path) {

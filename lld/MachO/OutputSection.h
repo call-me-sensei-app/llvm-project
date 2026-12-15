@@ -73,6 +73,11 @@ public:
   virtual void finalize() {}
 
   virtual void writeTo(uint8_t *buf) const = 0;
+  // Optional slice writer for streaming output: writes bytes [off, off + len)
+  // of this section into `buf` (assumed zero-initialized). Returns true if
+  // implemented.
+  virtual bool supportsWriteSlice() const { return false; }
+  virtual void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const {}
 
   // Handle section$start$ and section$end$ symbols.
   void assignAddressesToStartEndSymbols();

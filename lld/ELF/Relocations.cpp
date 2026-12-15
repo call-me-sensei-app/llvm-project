@@ -391,6 +391,26 @@ static void maybeReportDiscarded(Ctx &ctx, ELFSyncStream &msg, Undefined &sym) {
   auto *file = dyn_cast<ObjFile<ELFT>>(sym.file);
   if (!file || !sym.discardedSecIdx)
     return;
+  if (file->isCompacted) {
+    auto mbOrErr =
+        MemoryBuffer::getFile(file->getName(), false, false);
+    if (!mbOrErr) {
+      msg << "relocation refers to a symbol in a discarded section: " << &sym
+          << "\n>>> defined in " << file;
+      return;
+    }
+    auto elfObj = check(object::ELFFile<ELFT>::create((*mbOrErr)->getBuffer()));
+    ArrayRef<typename ELFT::Shdr> objSections = CHECK2(elfObj.sections(), file);
+    if (sym.type == ELF::STT_SECTION) {
+      msg << "relocation refers to a discarded section: ";
+      msg << CHECK2(elfObj.getSectionName(objSections[sym.discardedSecIdx]),
+                    file);
+    } else {
+      msg << "relocation refers to a symbol in a discarded section: " << &sym;
+    }
+    msg << "\n>>> defined in " << file;
+    return;
+  }
   ArrayRef<typename ELFT::Shdr> objSections =
       file->template getELFShdrs<ELFT>();
 
@@ -1164,7 +1184,14 @@ void TargetInfo::scanSection(InputSectionBase &sec, unsigned shard) {
 void RelocScan::scanEhSection(EhInputSection &s) {
   sec = &s;
   OffsetGetter getter(s);
-  s.relocations.reserve(s.rels.size());
+  size_t livePieces = 0;
+  for (const EhSectionPiece &p : s.cies)
+    if (p.outputOff != -1)
+      ++livePieces;
+  for (const EhSectionPiece &p : s.fdes)
+    if (p.outputOff != -1)
+      ++livePieces;
+  s.relocations.reserve(std::min(s.rels.size(), livePieces));
   for (const Relocation &r : s.rels) {
     // Ignore R_*_NONE and other marker relocations.
     if (r.expr == R_NONE)
@@ -1190,27 +1217,28 @@ void elf::scanRelocations(Ctx &ctx) {
   // MIPS modifies MipsGotSection during relocation scanning, which is not
   // suitable for parallelism.
   size_t numWorkers = ctx.arg.emachine == EM_MIPS ? 1 : ctx.arg.threadCount;
-  // Item 0 scans special sections (claimed first since .eh_frame is large)
-  // while item i scans ctx.objectFiles[i - 1].
-  parallelForSharded(
-      numWorkers, ctx.objectFiles.size() + 1, [&](size_t shard, size_t i) {
-        if (i != 0) {
-          for (InputSectionBase *s : ctx.objectFiles[i - 1]->getSections())
-            if (s && s->kind() == SectionBase::Regular && s->isLive() &&
-                (s->flags & SHF_ALLOC) &&
-                !(s->type == SHT_ARM_EXIDX && ctx.arg.emachine == EM_ARM))
-              ctx.target->scanSection(*s, shard);
-          return;
-        }
-        RelocScan scanner(ctx, nullptr, shard);
-        for (EhInputSection *sec : ctx.in.ehFrame->sections)
-          scanner.scanEhSection(*sec);
-        ARMExidxSyntheticSection *armExidx = ctx.in.armExidx.get();
-        if (armExidx && armExidx->isLive())
-          for (InputSection *sec : armExidx->exidxSections)
-            if (sec->isLive())
-              ctx.target->scanSection(*sec, shard);
-      });
+  ArrayRef<EhInputSection *> ehSecs = ctx.in.ehFrame->sections;
+  ARMExidxSyntheticSection *armExidx = ctx.in.armExidx.get();
+  size_t hasArmExidx = (armExidx && armExidx->isLive()) ? 1 : 0;
+  size_t totalItems = ehSecs.size() + hasArmExidx + ctx.objectFiles.size();
+  parallelForSharded(numWorkers, totalItems, [&](size_t shard, size_t i) {
+    if (i < ehSecs.size()) {
+      RelocScan(ctx, nullptr, shard).scanEhSection(*ehSecs[i]);
+      return;
+    }
+    if (i < ehSecs.size() + hasArmExidx) {
+      for (InputSection *sec : armExidx->exidxSections)
+        if (sec->isLive())
+          ctx.target->scanSection(*sec, shard);
+      return;
+    }
+    size_t fileIdx = i - ehSecs.size() - hasArmExidx;
+    for (InputSectionBase *s : ctx.objectFiles[fileIdx]->getSections())
+      if (s && s->kind() == SectionBase::Regular && s->isLive() &&
+          (s->flags & SHF_ALLOC) &&
+          !(s->type == SHT_ARM_EXIDX && ctx.arg.emachine == EM_ARM))
+        ctx.target->scanSection(*s, shard);
+  });
 }
 
 RelocationBaseSection &elf::getIRelativeSection(Ctx &ctx) {

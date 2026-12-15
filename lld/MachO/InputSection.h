@@ -74,12 +74,14 @@ protected:
   InputSection(Kind kind, const Section &section, ArrayRef<uint8_t> data,
                uint32_t align)
       : sectionKind(kind), keepUnique(false), hasAltEntry(false), isCold(false),
-        align(align), data(data), section(section) {}
+        hasUnwindSymAtZero(false), hasZeroUnwindEntry(false),
+        hasDeferredText(false), align(align), data(data), section(section) {}
 
   InputSection(const InputSection &rhs)
       : sectionKind(rhs.sectionKind), keepUnique(false), hasAltEntry(false),
-        isCold(rhs.isCold), align(rhs.align), data(rhs.data),
-        section(rhs.section) {}
+        isCold(rhs.isCold), hasUnwindSymAtZero(false),
+        hasZeroUnwindEntry(false), hasDeferredText(rhs.hasDeferredText),
+        align(rhs.align), data(rhs.data), section(rhs.section) {}
 
   Kind sectionKind;
 
@@ -100,6 +102,13 @@ public:
   // --bp-compression-sort), this flag is unset so that the priority-based
   // ordering takes precedence over cold partitioning.
   bool isCold : 1;
+  // Used by UnwindInfoSection::addSymbol() to deduplicate offset-0 symbols
+  // without a large hash map.
+  bool hasUnwindSymAtZero : 1;
+  bool hasZeroUnwindEntry : 1;
+  // True when a __TEXT,__text ConcatInputSection's bytes are loaded on demand
+  // from its ObjFile rather than kept permanently resident in memory.
+  bool hasDeferredText : 1;
   uint32_t align = 1;
 
   OutputSection *parent = nullptr;
@@ -140,6 +149,7 @@ public:
   bool isCoalescedWeak() const { return wasCoalesced && symbols.empty(); }
   bool shouldOmitFromOutput() const { return !live || isCoalescedWeak(); }
   void writeTo(uint8_t *buf);
+  void writeToWithData(uint8_t *buf, ArrayRef<uint8_t> srcData);
 
   void foldIdentical(ConcatInputSection *redundant,
                      Symbol::ICFFoldKind foldKind = Symbol::ICFFoldKind::Body);
@@ -166,6 +176,8 @@ public:
   // first and not copied to the output.
   bool wasCoalesced = false;
   bool live = !config->deadStrip;
+  // Offset within ObjFile's __TEXT,__text section when hasDeferredText is set.
+  uint32_t textSubsecOff = 0;
   // This variable has two usages. Initially, it represents the input order.
   // After assignAddresses is called, it represents the offset from the
   // beginning of the output section this section was assigned to.

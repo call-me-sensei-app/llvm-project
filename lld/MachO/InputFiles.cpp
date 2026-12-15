@@ -58,6 +58,7 @@
 
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/DWARF.h"
+#include "lld/Common/MmapBuffer.h"
 #include "lld/Common/Parallel.h"
 #include "lld/Common/Reproduce.h"
 #include "llvm/ADT/iterator.h"
@@ -72,9 +73,18 @@
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/TextAPI/Architecture.h"
 #include "llvm/TextAPI/InterfaceFile.h"
+#include "llvm/TextAPI/PackedVersion.h"
+#include "llvm/TextAPI/Target.h"
 
+#include <atomic>
 #include <optional>
+#include <thread>
 #include <type_traits>
+#if !_WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::MachO;
@@ -249,21 +259,10 @@ static bool compatWithTargetArch(const InputFile *file, const Header *hdr) {
 // Theoretically this caching could be more efficient by hoisting it, but that
 // would require altering many callers to track the state.
 DenseMap<CachedHashStringRef, MemoryBufferRef> macho::cachedReads;
-// Open a given file path and return it as a memory-mapped file.
-std::optional<MemoryBufferRef> macho::readFile(StringRef path) {
+
+std::optional<MemoryBufferRef>
+macho::registerMemoryBuffer(StringRef path, std::unique_ptr<MemoryBuffer> mb) {
   CachedHashStringRef key(path);
-  auto entry = cachedReads.find(key);
-  if (entry != cachedReads.end())
-    return entry->second;
-
-  ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr =
-      MemoryBuffer::getFile(path, false, /*RequiresNullTerminator=*/false);
-  if (std::error_code ec = mbOrErr.getError()) {
-    error("cannot open " + path + ": " + ec.message());
-    return std::nullopt;
-  }
-
-  std::unique_ptr<MemoryBuffer> &mb = *mbOrErr;
   MemoryBufferRef mbref = mb->getMemBufferRef();
   make<std::unique_ptr<MemoryBuffer>>(std::move(mb)); // take mb ownership
 
@@ -323,6 +322,23 @@ std::optional<MemoryBufferRef> macho::readFile(StringRef path) {
   return std::nullopt;
 }
 
+// Open a given file path and return it as a memory-mapped file.
+std::optional<MemoryBufferRef> macho::readFile(StringRef path) {
+  CachedHashStringRef key(path);
+  auto entry = cachedReads.find(key);
+  if (entry != cachedReads.end())
+    return entry->second;
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr =
+      MemoryBuffer::getFile(path, false, /*RequiresNullTerminator=*/false);
+  if (std::error_code ec = mbOrErr.getError()) {
+    error("cannot open " + path + ": " + ec.message());
+    return std::nullopt;
+  }
+
+  return registerMemoryBuffer(path, std::move(*mbOrErr));
+}
+
 InputFile::InputFile(Kind kind, const InterfaceFile &interface)
     : id(idCount++), fileKind(kind), name(saver().save(interface.getPath())) {}
 
@@ -373,19 +389,30 @@ static Error parseCallGraph(ArrayRef<uint8_t> data,
   return Error::success();
 }
 
+template <bool ThreadLocal, typename T, typename... Args>
+static T *allocObj(Args &&...args) {
+  if constexpr (ThreadLocal)
+    return makeThreadLocal<T>(std::forward<Args>(args)...);
+  else
+    return make<T>(std::forward<Args>(args)...);
+}
+
 // Parse the sequence of sections within a single LC_SEGMENT(_64).
 // Split each section into subsections.
-template <class SectionHeader>
-void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
+template <class SectionHeader, bool ThreadLocal>
+void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders,
+                            ArrayRef<const uint8_t *> sectionDataPtrs) {
   sections.reserve(sectionHeaders.size());
   auto *buf = reinterpret_cast<const uint8_t *>(mb.getBufferStart());
 
-  for (const SectionHeader &sec : sectionHeaders) {
+  for (size_t secIdx = 0; secIdx < sectionHeaders.size(); ++secIdx) {
+    const SectionHeader &sec = sectionHeaders[secIdx];
     StringRef name =
         StringRef(sec.sectname, strnlen(sec.sectname, sizeof(sec.sectname)));
     StringRef segname =
         StringRef(sec.segname, strnlen(sec.segname, sizeof(sec.segname)));
-    sections.push_back(make<Section>(this, segname, name, sec.flags, sec.addr));
+    sections.push_back(
+        allocObj<ThreadLocal, Section>(this, segname, name, sec.flags, sec.addr));
     if (sec.align >= 32) {
       error("alignment " + std::to_string(sec.align) + " of section " + name +
             " is too large");
@@ -393,8 +420,9 @@ void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
     }
     Section &section = *sections.back();
     uint32_t align = 1 << sec.align;
-    ArrayRef<uint8_t> data = {isZeroFill(sec.flags) ? nullptr
-                                                    : buf + sec.offset,
+    const uint8_t *secPtr =
+        sectionDataPtrs.empty() ? (buf + sec.offset) : sectionDataPtrs[secIdx];
+    ArrayRef<uint8_t> data = {isZeroFill(sec.flags) ? nullptr : secPtr,
                               static_cast<size_t>(sec.size)};
 
     auto splitRecords = [&](size_t recordSize) -> void {
@@ -403,7 +431,7 @@ void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
       Subsections &subsections = section.subsections;
       subsections.reserve(data.size() / recordSize);
       for (uint64_t off = 0; off < data.size(); off += recordSize) {
-        auto *isec = make<ConcatInputSection>(
+        auto *isec = allocObj<ThreadLocal, ConcatInputSection>(
             section, data.slice(off, std::min(data.size(), recordSize)), align);
         subsections.push_back({off, isec});
       }
@@ -416,22 +444,22 @@ void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
               " contains relocations, which is unsupported");
       bool dedupLiterals =
           name == section_names::objcMethname || config->dedupStrings;
-      InputSection *isec =
-          make<CStringInputSection>(section, data, align, dedupLiterals);
-      // FIXME: parallelize this?
+      InputSection *isec = allocObj<ThreadLocal, CStringInputSection>(
+          section, data, align, dedupLiterals);
       cast<CStringInputSection>(isec)->splitIntoPieces();
       section.subsections.push_back({0, isec});
     } else if (isWordLiteralSection(sec.flags)) {
       if (sec.nreloc)
         fatal(toString(this) + ": " + sec.segname + "," + sec.sectname +
               " contains relocations, which is unsupported");
-      InputSection *isec = make<WordLiteralInputSection>(section, data, align);
+      InputSection *isec =
+          allocObj<ThreadLocal, WordLiteralInputSection>(section, data, align);
       section.subsections.push_back({0, isec});
     } else if (auto recordSize = getRecordSize(segname, name)) {
       splitRecords(*recordSize);
     } else if (name == section_names::ehFrame &&
                segname == segment_names::text) {
-      splitEhFrames(data, *sections.back());
+      splitEhFrames<ThreadLocal>(data, *sections.back());
     } else if (segname == segment_names::llvm) {
       if (config->callGraphProfileSort && name == section_names::cgProfile)
         checkError(parseCallGraph(data, callGraph));
@@ -448,7 +476,8 @@ void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
       if (name == section_names::addrSig)
         addrSigSection = sections.back();
 
-      auto *isec = make<ConcatInputSection>(section, data, align);
+      auto *isec =
+          allocObj<ThreadLocal, ConcatInputSection>(section, data, align);
       if (isDebugSection(isec->getFlags()) &&
           isec->getSegName() == segment_names::dwarf) {
         // Instead of emitting DWARF sections, we emit STABS symbols to the
@@ -462,6 +491,7 @@ void ObjFile::parseSections(ArrayRef<SectionHeader> sectionHeaders) {
   }
 }
 
+template <bool ThreadLocal>
 void ObjFile::splitEhFrames(ArrayRef<uint8_t> data, Section &ehFrameSection) {
   EhReader reader(this, data, /*dataOff=*/0);
   size_t off = 0;
@@ -481,9 +511,9 @@ void ObjFile::splitEhFrames(ArrayRef<uint8_t> data, Section &ehFrameSection) {
     // Note that we still want to preserve the alignment of the overall section,
     // just not of the individual EH frames.
     ehFrameSection.subsections.push_back(
-        {frameOff, make<ConcatInputSection>(ehFrameSection,
-                                            data.slice(frameOff, fullLength),
-                                            /*align=*/1)});
+        {frameOff, allocObj<ThreadLocal, ConcatInputSection>(
+                       ehFrameSection, data.slice(frameOff, fullLength),
+                       /*align=*/1)});
   }
   ehFrameSection.doneSplitting = true;
 }
@@ -1136,14 +1166,859 @@ void ObjFile::parseLinkerOptions(SmallVectorImpl<StringRef> &LCLinkerOptions) {
   }
 }
 
+static bool isUnwindSection(const Section &sec) {
+  return sec.name == section_names::compactUnwind ||
+         sec.name == section_names::ehFrame;
+}
+
+namespace lld::macho {
+struct ObjParseState {
+  struct PendingNonSec {
+    enum Kind : uint8_t { Common, ExtAbs, Indr, Pbud };
+    Kind kind;
+    uint32_t symIndex;
+    CachedHashStringRef hashedName;
+    StringRef aliasedName;
+    uint64_t value;
+    uint32_t align;
+    uint16_t nDesc;
+    bool isPrivateExtern;
+  };
+  struct PendingSecDef {
+    uint32_t symIndex;
+    CachedHashStringRef hashedName;
+    InputSection *isec;
+    uint64_t value;
+    uint64_t size;
+    uint16_t nDesc;
+    uint8_t nType;
+  };
+  struct PendingUndef {
+    uint32_t symIndex;
+    CachedHashStringRef hashedName;
+    bool isWeakRef;
+  };
+
+  SmallVector<StringRef, 4> lcLinkerOptions;
+  std::vector<PendingNonSec> pendingNonSec;
+  std::vector<PendingSecDef> pendingSecDefs;
+  std::vector<PendingUndef> pendingUndefs;
+  std::vector<std::string> pendingErrors;
+  Section *ehFrameSection = nullptr;
+  std::unique_ptr<MemoryBuffer> fallbackMb;
+  bool warnMissingSubsections = false;
+  bool hasDebugSections = false;
+
+  void reset() {
+    lcLinkerOptions.clear();
+    pendingNonSec.clear();
+    pendingSecDefs.clear();
+    pendingUndefs.clear();
+    pendingErrors.clear();
+    ehFrameSection = nullptr;
+    fallbackMb.reset();
+    warnMissingSubsections = false;
+    hasDebugSections = false;
+  }
+};
+} // namespace lld::macho
+
+template <class LP>
+void ObjFile::prepareSymbols(ArrayRef<typename LP::section> sectionHeaders,
+                             ArrayRef<typename LP::nlist> nList,
+                             const char *strtab, bool subsectionsViaSymbols,
+                             ObjParseState &state) {
+  using NList = typename LP::nlist;
+
+  std::vector<std::vector<uint32_t>> symbolsBySection(sections.size());
+  symbols.resize(nList.size());
+  SmallVector<unsigned, 32> undefineds;
+  for (uint32_t i = 0; i < nList.size(); ++i) {
+    const NList &sym = nList[i];
+    if (sym.n_type & N_STAB)
+      continue;
+
+    if ((sym.n_type & N_TYPE) == N_SECT) {
+      if (sym.n_sect == 0) {
+        fatal("section symbol " + StringRef(strtab + sym.n_strx) + " in " +
+              toString(this) + " has an invalid section index [0]");
+      }
+      if (sym.n_sect > sections.size()) {
+        fatal("section symbol " + StringRef(strtab + sym.n_strx) + " in " +
+              toString(this) + " has an invalid section index [" +
+              Twine(static_cast<unsigned>(sym.n_sect)) +
+              "] greater than the total number of sections [" +
+              Twine(sections.size()) + "]");
+      }
+      Subsections &subsections = sections[sym.n_sect - 1]->subsections;
+      if (subsections.empty())
+        continue;
+      symbolsBySection[sym.n_sect - 1].push_back(i);
+    } else if (isUndef(sym)) {
+      undefineds.push_back(i);
+    } else {
+      StringRef name = StringRef(strtab + sym.n_strx);
+      uint8_t type = sym.n_type & N_TYPE;
+      bool isPrivateExtern = sym.n_type & N_PEXT || forceHidden;
+      switch (type) {
+      case N_UNDF:
+        state.pendingNonSec.push_back(
+            {ObjParseState::PendingNonSec::Common, i, CachedHashStringRef(name),
+             StringRef(), sym.n_value, 1u << GET_COMM_ALIGN(sym.n_desc),
+             sym.n_desc, isPrivateExtern});
+        break;
+      case N_ABS:
+        assert(!(sym.n_desc & N_ARM_THUMB_DEF) &&
+               "ARM32 arch is not supported");
+        if (sym.n_type & N_EXT) {
+          state.pendingNonSec.push_back(
+              {ObjParseState::PendingNonSec::ExtAbs, i,
+               CachedHashStringRef(name), StringRef(), sym.n_value, 0,
+               sym.n_desc, isPrivateExtern});
+        } else {
+          auto *defined = makeThreadLocal<Defined>(
+              name, this, nullptr, sym.n_value, /*size=*/0,
+              /*isWeakDef=*/false, /*isExternal=*/false,
+              /*isPrivateExtern=*/false, /*includeInSymtab=*/true,
+              /*isReferencedDynamically=*/false, sym.n_desc & N_NO_DEAD_STRIP);
+          defined->cold = sym.n_desc & N_COLD_FUNC;
+          symbols[i] = defined;
+        }
+        break;
+      case N_INDR:
+        if (sym.n_type & N_EXT) {
+          StringRef aliasedName = StringRef(strtab + sym.n_value);
+          state.pendingNonSec.push_back(
+              {ObjParseState::PendingNonSec::Indr, i,
+               CachedHashStringRef(name, 0), aliasedName, 0, 0, sym.n_desc,
+               isPrivateExtern});
+        }
+        break;
+      case N_PBUD:
+        state.pendingNonSec.push_back({ObjParseState::PendingNonSec::Pbud, i,
+                                       CachedHashStringRef(name, 0),
+                                       StringRef(), 0, 0, 0, false});
+        break;
+      default:
+        llvm_unreachable("invalid symbol type");
+      }
+    }
+  }
+
+  auto handleSectionSym = [&](uint32_t symIndex, const NList &sym,
+                              StringRef name, InputSection *isec,
+                              uint64_t value, uint64_t size) {
+    assert(!(sym.n_desc & N_ARM_THUMB_DEF) && "ARM32 arch is not supported");
+    if ((sym.n_type & N_EXT) && !shouldIgnoreLabel(isec, name)) {
+      state.pendingSecDefs.push_back({symIndex, CachedHashStringRef(name), isec,
+                                      value, size, sym.n_desc, sym.n_type});
+      return;
+    }
+    bool includeInSymtab = !isPrivateLabel(name) && !isEhFrameSection(*isec);
+    auto *defined = makeThreadLocal<Defined>(
+        name, isec->getFile(), isec, value, size, sym.n_desc & N_WEAK_DEF,
+        /*isExternal=*/false, /*isPrivateExtern=*/false, includeInSymtab,
+        sym.n_desc & REFERENCED_DYNAMICALLY, sym.n_desc & N_NO_DEAD_STRIP);
+    defined->cold = sym.n_desc & N_COLD_FUNC;
+    symbols[symIndex] = defined;
+  };
+
+  for (size_t i = 0; i < sections.size(); ++i) {
+    Subsections &subsections = sections[i]->subsections;
+    if (subsections.empty())
+      continue;
+    std::vector<uint32_t> &symbolIndices = symbolsBySection[i];
+    uint64_t sectionAddr = sectionHeaders[i].addr;
+    uint32_t sectionAlign = 1u << sectionHeaders[i].align;
+
+    if (sections[i]->doneSplitting) {
+      for (size_t j = 0; j < symbolIndices.size(); ++j) {
+        const uint32_t symIndex = symbolIndices[j];
+        const NList &sym = nList[symIndex];
+        StringRef name = strtab + sym.n_strx;
+        uint64_t symbolOffset = sym.n_value - sectionAddr;
+        InputSection *isec =
+            findContainingSubsection(*sections[i], &symbolOffset);
+        if (symbolOffset != 0) {
+          state.pendingErrors.push_back((toString(*sections[i]) + ":  symbol " +
+                                         name + " at misaligned offset")
+                                            .str());
+          continue;
+        }
+        handleSectionSym(symIndex, sym, name, isec, 0, isec->getSize());
+      }
+      continue;
+    }
+    sections[i]->doneSplitting = true;
+
+    llvm::stable_sort(symbolIndices, [&](uint32_t lhs, uint32_t rhs) {
+      if (nList[lhs].n_value == nList[rhs].n_value &&
+          nList[lhs].n_type & N_EXT && nList[rhs].n_type & N_EXT)
+        return !(nList[lhs].n_desc & N_WEAK_DEF) &&
+               (nList[rhs].n_desc & N_WEAK_DEF);
+      return nList[lhs].n_value < nList[rhs].n_value;
+    });
+    size_t sameAddrGroupIdx = 0;
+    bool sameAddrHasRegularSymbol = false;
+    for (size_t j = 0; j < symbolIndices.size(); ++j) {
+      const uint32_t symIndex = symbolIndices[j];
+      const NList &sym = nList[symIndex];
+      if (j == sameAddrGroupIdx) {
+        sameAddrHasRegularSymbol = false;
+        while (sameAddrGroupIdx < symbolIndices.size()) {
+          const NList &sameAddrSym = nList[symbolIndices[sameAddrGroupIdx]];
+          if (sameAddrSym.n_value != sym.n_value)
+            break;
+          sameAddrHasRegularSymbol |= !(sameAddrSym.n_desc & N_ALT_ENTRY);
+          ++sameAddrGroupIdx;
+        }
+      }
+      StringRef name = StringRef(strtab + sym.n_strx);
+      Subsection &subsec = subsections.back();
+      InputSection *isec = subsec.isec;
+
+      uint64_t subsecAddr = sectionAddr + subsec.offset;
+      size_t symbolOffset = sym.n_value - subsecAddr;
+      uint64_t symbolSize =
+          j + 1 < symbolIndices.size()
+              ? nList[symbolIndices[j + 1]].n_value - sym.n_value
+              : isec->data.size() - symbolOffset;
+      const bool isInteriorAltEntry =
+          (sym.n_desc & N_ALT_ENTRY) && !sameAddrHasRegularSymbol;
+      if (!subsectionsViaSymbols || symbolOffset == 0 || isInteriorAltEntry ||
+          !isa<ConcatInputSection>(isec)) {
+        isec->hasAltEntry = symbolOffset != 0;
+        handleSectionSym(symIndex, sym, name, isec, symbolOffset, symbolSize);
+        continue;
+      }
+      auto *concatIsec = cast<ConcatInputSection>(isec);
+      auto *nextIsec = makeThreadLocal<ConcatInputSection>(*concatIsec);
+      nextIsec->wasCoalesced = false;
+      if (isZeroFill(isec->getFlags())) {
+        nextIsec->data = {nullptr, isec->data.size() - symbolOffset};
+        isec->data = {nullptr, symbolOffset};
+      } else {
+        nextIsec->data = isec->data.slice(symbolOffset);
+        isec->data = isec->data.slice(0, symbolOffset);
+      }
+
+      handleSectionSym(symIndex, sym, name, nextIsec, /*value=*/0, symbolSize);
+      nextIsec->align = MinAlign(sectionAlign, sym.n_value);
+      subsections.push_back({sym.n_value - sectionAddr, nextIsec});
+    }
+  }
+
+  state.pendingUndefs.reserve(undefineds.size());
+  for (unsigned idx : undefineds) {
+    const NList &sym = nList[idx];
+    StringRef name = StringRef(strtab + sym.n_strx);
+    state.pendingUndefs.push_back(
+        {idx, CachedHashStringRef(name), static_cast<bool>(sym.n_desc & N_WEAK_REF)});
+  }
+}
+
+template <class LP> bool ObjFile::checkCompat() {
+  using Header = typename LP::mach_header;
+  if (!compatArch)
+    return false;
+  auto *hdr = reinterpret_cast<const Header *>(mb.getBufferStart());
+  compatArch = compatWithTargetArch(this, hdr);
+  return compatArch;
+}
+
+template <class LP> void ObjFile::prepareParse(ObjParseState &state) {
+  if (!compatArch)
+    return;
+  using Header = typename LP::mach_header;
+  using SegmentCommand = typename LP::segment_command;
+  using SectionHeader = typename LP::section;
+  using NList = typename LP::nlist;
+
+  auto *buf = reinterpret_cast<const uint8_t *>(mb.getBufferStart());
+  auto *hdr = reinterpret_cast<const Header *>(mb.getBufferStart());
+
+  parseLinkerOptions<LP>(state.lcLinkerOptions);
+
+  ArrayRef<SectionHeader> sectionHeaders;
+  if (const load_command *cmd = findCommand(hdr, LP::segmentLCType)) {
+    auto *c = reinterpret_cast<const SegmentCommand *>(cmd);
+    sectionHeaders = ArrayRef<SectionHeader>{
+        reinterpret_cast<const SectionHeader *>(c + 1), c->nsects};
+    parseSections<SectionHeader, /*ThreadLocal=*/true>(sectionHeaders);
+  }
+
+  if (const load_command *cmd = findCommand(hdr, LC_SYMTAB)) {
+    auto *c = reinterpret_cast<const symtab_command *>(cmd);
+    ArrayRef<NList> nList(reinterpret_cast<const NList *>(buf + c->symoff),
+                          c->nsyms);
+    const char *strtab = reinterpret_cast<const char *>(buf) + c->stroff;
+    bool subsectionsViaSymbols = hdr->flags & MH_SUBSECTIONS_VIA_SYMBOLS;
+    if (config->warnMissingSubsectionsViaSymbols && !subsectionsViaSymbols &&
+        !sectionHeaders.empty())
+      state.warnMissingSubsections = true;
+    prepareSymbols<LP>(sectionHeaders, nList, strtab, subsectionsViaSymbols,
+                       state);
+  }
+}
+
+void ObjFile::registerParsedSymbols(ObjParseState &state) {
+  if (!compatArch)
+    return;
+  unprocessedLCLinkerOptions.append(state.lcLinkerOptions);
+  if (state.warnMissingSubsections)
+    warn(toString(this) + ": missing MH_SUBSECTIONS_VIA_SYMBOLS");
+  for (const std::string &err : state.pendingErrors)
+    error(err);
+
+  for (const auto &p : state.pendingNonSec) {
+    switch (p.kind) {
+    case ObjParseState::PendingNonSec::Common:
+      symbols[p.symIndex] = symtab->addCommon(p.hashedName, this, p.value,
+                                              p.align, p.isPrivateExtern);
+      break;
+    case ObjParseState::PendingNonSec::ExtAbs:
+      symbols[p.symIndex] = symtab->addDefined(
+          p.hashedName, this, nullptr, p.value, /*size=*/0,
+          /*isWeakDef=*/false, p.isPrivateExtern,
+          /*isReferencedDynamically=*/false, p.nDesc & N_NO_DEAD_STRIP,
+          /*isWeakDefCanBeHidden=*/false, p.nDesc & N_COLD_FUNC);
+      break;
+    case ObjParseState::PendingNonSec::Indr: {
+      auto *alias = make<AliasSymbol>(this, p.hashedName.val(), p.aliasedName,
+                                      p.isPrivateExtern);
+      aliases.push_back(alias);
+      symbols[p.symIndex] = alias;
+      break;
+    }
+    case ObjParseState::PendingNonSec::Pbud:
+      error("TODO: support symbols of type N_PBUD");
+      break;
+    }
+  }
+
+  for (const auto &p : state.pendingSecDefs) {
+    bool isWeakDefCanBeHidden =
+        (p.nDesc & (N_WEAK_DEF | N_WEAK_REF)) == (N_WEAK_DEF | N_WEAK_REF);
+    bool isPrivateExtern = p.nType & N_PEXT || forceHidden;
+    if (isWeakDefCanBeHidden && isPrivateExtern)
+      isWeakDefCanBeHidden = false;
+    else if (isWeakDefCanBeHidden)
+      isPrivateExtern = true;
+    symbols[p.symIndex] = symtab->addDefined(
+        p.hashedName, p.isec->getFile(), p.isec, p.value, p.size,
+        p.nDesc & N_WEAK_DEF, isPrivateExtern,
+        p.nDesc & REFERENCED_DYNAMICALLY, p.nDesc & N_NO_DEAD_STRIP,
+        isWeakDefCanBeHidden, p.nDesc & N_COLD_FUNC);
+  }
+
+  for (const auto &p : state.pendingUndefs)
+    symbols[p.symIndex] = symtab->addUndefined(p.hashedName, this, p.isWeakRef);
+
+  // Clear temporary symbol queues while retaining capacity for reuse across
+  // sub-batches.
+  state.pendingNonSec.clear();
+  state.pendingSecDefs.clear();
+  state.pendingUndefs.clear();
+  state.pendingErrors.clear();
+}
+
+bool macho::preadFileRange(StringRef path, uint8_t *dst, size_t len,
+                           uint64_t off) {
+#if _WIN32
+  (void)path;
+  (void)dst;
+  (void)len;
+  (void)off;
+  return false;
+#else
+  if (len == 0)
+    return true;
+  SmallString<256> pathBuf(path);
+  int fd = ::open(pathBuf.c_str(), O_RDONLY);
+  if (fd < 0)
+    return false;
+  size_t done = 0;
+  bool ok = true;
+  while (done < len) {
+    ssize_t n = ::pread(fd, dst + done, len - done,
+                        static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ok = false;
+      break;
+    }
+    if (n == 0) {
+      ok = false;
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return ok;
+#endif
+}
+
+template <class LP>
+void ObjFile::prepareParseStreamed(ObjParseState &state,
+                                   std::vector<uint8_t> &rawBuf) {
+  (void)rawBuf;
+  if (!compatArch)
+    return;
+  using Header = typename LP::mach_header;
+  using SegmentCommand = typename LP::segment_command;
+  using SectionHeader = typename LP::section;
+  using NList = typename LP::nlist;
+
+  const auto *buf = reinterpret_cast<const uint8_t *>(this->mb.getBufferStart());
+  auto *hdr = reinterpret_cast<const Header *>(buf);
+  const size_t rawSize = this->mb.getBufferSize();
+
+  auto fallbackToOwnedBuffer = [&]() {
+    state.fallbackMb = MemoryBuffer::getMemBufferCopy(
+        StringRef(reinterpret_cast<const char *>(buf), rawSize), getName());
+    this->mb = state.fallbackMb->getMemBufferRef();
+    prepareParse<LP>(state);
+  };
+
+  size_t hdrAndCmdsSize = sizeof(Header) + hdr->sizeofcmds;
+  if (hdrAndCmdsSize > rawSize) {
+    fallbackToOwnedBuffer();
+    return;
+  }
+
+  ArrayRef<SectionHeader> rawSecHdrs;
+  const SegmentCommand *segCmd = nullptr;
+  if (const load_command *cmd = findCommand(hdr, LP::segmentLCType)) {
+    segCmd = reinterpret_cast<const SegmentCommand *>(cmd);
+    rawSecHdrs = ArrayRef<SectionHeader>{
+        reinterpret_cast<const SectionHeader *>(segCmd + 1), segCmd->nsects};
+  }
+
+  const auto *symCmd = findCommand<symtab_command>(hdr, LC_SYMTAB);
+  const auto *lohCmd =
+      findCommand<linkedit_data_command>(hdr, LC_LINKER_OPTIMIZATION_HINT);
+  const auto *dicCmd =
+      findCommand<linkedit_data_command>(hdr, LC_DATA_IN_CODE);
+
+  // Fall back to an owned full buffer if the object contains DWARF debug
+  // sections or out-of-bounds headers.
+  if ((symCmd && uint64_t(symCmd->stroff) + symCmd->strsize > rawSize) ||
+      (lohCmd && uint64_t(lohCmd->dataoff) + lohCmd->datasize > rawSize) ||
+      (dicCmd && uint64_t(dicCmd->dataoff) + dicCmd->datasize > rawSize)) {
+    fallbackToOwnedBuffer();
+    return;
+  }
+  for (const SectionHeader &sec : rawSecHdrs) {
+    StringRef segname(sec.segname, strnlen(sec.segname, sizeof(sec.segname)));
+    if ((isDebugSection(sec.flags) && segname == segment_names::dwarf) ||
+        (!isZeroFill(sec.flags) &&
+         uint64_t(sec.offset) + sec.size > rawSize)) {
+      fallbackToOwnedBuffer();
+      return;
+    }
+  }
+
+  size_t blobSize = alignTo<8>(hdrAndCmdsSize);
+  size_t strtabBlobOff = blobSize;
+  size_t strtabSize = symCmd ? symCmd->strsize : 0;
+  blobSize += alignTo<8>(strtabSize);
+  size_t lohBlobOff = blobSize;
+  size_t lohSize = lohCmd ? lohCmd->datasize : 0;
+  blobSize += alignTo<8>(lohSize);
+  size_t dicBlobOff = blobSize;
+  size_t dicSize = dicCmd ? dicCmd->datasize : 0;
+  blobSize += alignTo<8>(dicSize);
+
+  SmallVector<size_t, 16> secBlobOff(rawSecHdrs.size(), SIZE_MAX);
+  for (size_t i = 0; i < rawSecHdrs.size(); ++i) {
+    const SectionHeader &sec = rawSecHdrs[i];
+    if (isZeroFill(sec.flags) || sec.size == 0)
+      continue;
+    StringRef segname(sec.segname, strnlen(sec.segname, sizeof(sec.segname)));
+    StringRef sectname(sec.sectname,
+                       strnlen(sec.sectname, sizeof(sec.sectname)));
+    if (segname == segment_names::text && sectname == section_names::text &&
+        sectionType(sec.flags) == S_REGULAR && textSectionIdx == UINT32_MAX &&
+        sec.size >= 4096) {
+      textSectionIdx = static_cast<uint32_t>(i);
+      textFileOff = sec.offset;
+      textFileSize = static_cast<uint32_t>(sec.size);
+      hasDeferredText = true;
+      continue;
+    }
+    if (segname == segment_names::ld &&
+        sectname == section_names::compactUnwind)
+      continue;
+    if (segname == segment_names::llvm)
+      continue;
+    secBlobOff[i] = blobSize;
+    blobSize += alignTo<8>(static_cast<size_t>(sec.size));
+  }
+
+  ownedBlob = std::make_unique<uint8_t[]>(blobSize);
+  uint8_t *blob = ownedBlob.get();
+  memcpy(blob, buf, hdrAndCmdsSize);
+  if (strtabSize)
+    memcpy(blob + strtabBlobOff, buf + symCmd->stroff, strtabSize);
+  if (lohSize) {
+    memcpy(blob + lohBlobOff, buf + lohCmd->dataoff, lohSize);
+    ownedLoh = ArrayRef<uint8_t>(blob + lohBlobOff, lohSize);
+  }
+  if (dicSize) {
+    memcpy(blob + dicBlobOff, buf + dicCmd->dataoff, dicSize);
+    ownedDataInCode = ArrayRef<data_in_code_entry>(
+        reinterpret_cast<const data_in_code_entry *>(blob + dicBlobOff),
+        dicSize / sizeof(data_in_code_entry));
+  }
+
+  SmallVector<const uint8_t *, 16> secDataPtrs(rawSecHdrs.size(), nullptr);
+  for (size_t i = 0; i < rawSecHdrs.size(); ++i) {
+    const SectionHeader &sec = rawSecHdrs[i];
+    if (isZeroFill(sec.flags))
+      continue;
+    if (secBlobOff[i] != SIZE_MAX) {
+      memcpy(blob + secBlobOff[i], buf + sec.offset,
+             static_cast<size_t>(sec.size));
+      secDataPtrs[i] = blob + secBlobOff[i];
+    } else {
+      secDataPtrs[i] = buf + sec.offset;
+    }
+  }
+  isStreamed = true;
+
+  auto *ownedHdr = reinterpret_cast<const Header *>(blob);
+  for (auto *cmd :
+       findCommands<linker_option_command>(ownedHdr, LC_LINKER_OPTION)) {
+    StringRef data{reinterpret_cast<const char *>(cmd + 1),
+                   cmd->cmdsize - sizeof(linker_option_command)};
+    parseLCLinkerOption(state.lcLinkerOptions, this, cmd->count, data);
+  }
+
+  ArrayRef<SectionHeader> ownedSecHdrs;
+  if (segCmd) {
+    size_t segOff = reinterpret_cast<const uint8_t *>(segCmd) - buf;
+    auto *ownedSeg = reinterpret_cast<const SegmentCommand *>(blob + segOff);
+    ownedSecHdrs = ArrayRef<SectionHeader>{
+        reinterpret_cast<const SectionHeader *>(ownedSeg + 1),
+        ownedSeg->nsects};
+    parseSections<SectionHeader, /*ThreadLocal=*/true>(ownedSecHdrs,
+                                                       secDataPtrs);
+  }
+
+  if (symCmd) {
+    ArrayRef<NList> nList(reinterpret_cast<const NList *>(buf + symCmd->symoff),
+                          symCmd->nsyms);
+    const char *ownedStrtab =
+        reinterpret_cast<const char *>(blob + strtabBlobOff);
+    bool subsectionsViaSymbols = hdr->flags & MH_SUBSECTIONS_VIA_SYMBOLS;
+    if (config->warnMissingSubsectionsViaSymbols && !subsectionsViaSymbols &&
+        !ownedSecHdrs.empty())
+      state.warnMissingSubsections = true;
+    prepareSymbols<LP>(ownedSecHdrs, nList, ownedStrtab, subsectionsViaSymbols,
+                       state);
+  }
+}
+
+namespace {
+MmapBumpArena &streamedUnwindArena() {
+  static MmapBumpArena arena(1024 * 1024);
+  return arena;
+}
+} // namespace
+
+namespace lld::macho {
+void releaseStreamedUnwindArena() { streamedUnwindArena().reset(); }
+} // namespace lld::macho
+
+template <class LP>
+void ObjFile::finishStreamedParallel(ObjParseState &state,
+                                     ArrayRef<uint8_t> rawBuf) {
+  parseUnwindParallel<LP>(state);
+  if (!compatArch || !isStreamed)
+    return;
+
+  // Compact the sliced 16-byte __compact_unwind entries into a shared
+  // mmap-backed arena that is unmapped immediately after
+  // UnwindInfoSection::finalize().
+  for (Section *sec : sections) {
+    if (sec->name != section_names::compactUnwind)
+      continue;
+    size_t totalBytes = 0;
+    for (const Subsection &sub : sec->subsections)
+      totalBytes += sub.isec->data.size();
+    if (totalBytes > 0) {
+      uint8_t *dst = streamedUnwindArena().allocate(totalBytes, 8);
+      for (Subsection &sub : sec->subsections) {
+        size_t sz = sub.isec->data.size();
+        if (sz > 0) {
+          memcpy(dst, sub.isec->data.data(), sz);
+          sub.isec->data = ArrayRef<uint8_t>(dst, sz);
+          dst += sz;
+        }
+      }
+    }
+  }
+
+  // Parse remaining relocations while rawBuf is hot in cache.
+  parseDeferredRelocationsImpl<LP>();
+  relocationsParsed = true;
+
+  // Detach __TEXT,__text subsections from the transient rawBuf so their bytes
+  // can be streamed on demand during ICF / output writing.
+  if (hasDeferredText && textSectionIdx < sections.size()) {
+    const uint8_t *textBase = rawBuf.data() + textFileOff;
+    for (Subsection &sub : sections[textSectionIdx]->subsections) {
+      auto *cisec = cast<ConcatInputSection>(sub.isec);
+      if (!cisec->data.empty() && cisec->data.data() != nullptr) {
+        cisec->textSubsecOff =
+            static_cast<uint32_t>(cisec->data.data() - textBase);
+        cisec->hasDeferredText = true;
+        cisec->data = ArrayRef<uint8_t>(nullptr, cisec->data.size());
+      }
+    }
+  }
+
+  mb = MemoryBufferRef("", getName());
+}
+
+template <class LP> void ObjFile::parseUnwindParallel(ObjParseState &state) {
+  if (!compatArch)
+    return;
+  using Header = typename LP::mach_header;
+  using SegmentCommand = typename LP::segment_command;
+  using SectionHeader = typename LP::section;
+
+  auto *hdr = reinterpret_cast<const Header *>(mb.getBufferStart());
+  if (const load_command *cmd = findCommand(hdr, LP::segmentLCType)) {
+    auto *c = reinterpret_cast<const SegmentCommand *>(cmd);
+    ArrayRef<SectionHeader> sectionHeaders{
+        reinterpret_cast<const SectionHeader *>(c + 1), c->nsects};
+    for (size_t i = 0, n = sections.size(); i < n; ++i)
+      if (!sections[i]->subsections.empty() && isUnwindSection(*sections[i]))
+        parseRelocations(sectionHeaders, sectionHeaders[i], *sections[i]);
+  }
+
+  state.hasDebugSections = !debugSections.empty();
+
+  Section *compactUnwindSection = nullptr;
+  for (Section *sec : sections) {
+    if (sec->name == section_names::compactUnwind)
+      compactUnwindSection = sec;
+    else if (sec->name == section_names::ehFrame)
+      state.ehFrameSection = sec;
+  }
+  if (compactUnwindSection)
+    registerCompactUnwind</*ThreadLocal=*/true>(*compactUnwindSection);
+}
+
+void ObjFile::finishEhAndDebug(ObjParseState &state) {
+  if (!compatArch)
+    return;
+  if (state.hasDebugSections)
+    parseDebugInfo();
+  if (state.ehFrameSection)
+    registerEhFrames(*state.ehFrameSection);
+}
+
+void macho::parseObjFilesBatch(ArrayRef<ObjFile *> objs) {
+  if (objs.empty())
+    return;
+  const bool is64 = target->wordSize == 8;
+  for (ObjFile *obj : objs) {
+    if (is64)
+      obj->checkCompat<LP64>();
+    else
+      obj->checkCompat<ILP32>();
+  }
+
+  // Process in bounded sub-batches so temporary ObjParseState symbol queues
+  // stay small (~1 MiB) while keeping worker threads saturated.
+  constexpr size_t kChunkSize = 24;
+  std::vector<ObjParseState> states(std::min(kChunkSize, objs.size()));
+  for (size_t base = 0; base < objs.size(); base += kChunkSize) {
+    ArrayRef<ObjFile *> chunk =
+        objs.slice(base, std::min(kChunkSize, objs.size() - base));
+    for (size_t i = 0; i < chunk.size(); ++i)
+      states[i].reset();
+
+    parallelFor(0, chunk.size(), [&](size_t i) {
+      if (is64)
+        chunk[i]->prepareParse<LP64>(states[i]);
+      else
+        chunk[i]->prepareParse<ILP32>(states[i]);
+    });
+
+    for (size_t i = 0; i < chunk.size(); ++i) {
+      chunk[i]->registerParsedSymbols(states[i]);
+      if (config->printEachFile)
+        message(toString(chunk[i]));
+      inputFiles.insert(chunk[i]);
+    }
+
+    parallelFor(0, chunk.size(), [&](size_t i) {
+      if (is64)
+        chunk[i]->parseUnwindParallel<LP64>(states[i]);
+      else
+        chunk[i]->parseUnwindParallel<ILP32>(states[i]);
+    });
+
+    for (size_t i = 0; i < chunk.size(); ++i)
+      chunk[i]->finishEhAndDebug(states[i]);
+  }
+}
+
+void macho::parseStreamedObjFilesBatch(ArrayRef<StreamedObjDesc> descs,
+                                       SmallVectorImpl<ObjFile *> &outObjs) {
+  if (descs.empty())
+    return;
+  outObjs.reserve(outObjs.size() + descs.size());
+
+  constexpr size_t kChunkSize = 48;
+  size_t bufCount = std::min(kChunkSize, descs.size());
+  std::vector<MappedFileView> chunkViews(bufCount);
+  std::vector<uint8_t> dummyVec;
+  std::vector<uint8_t> readOk(bufCount, 0);
+  std::vector<ObjParseState> states(bufCount);
+  SmallVector<ObjFile *, kChunkSize> chunkObjs;
+
+  for (size_t base = 0; base < descs.size(); base += kChunkSize) {
+    ArrayRef<StreamedObjDesc> chunk =
+        descs.slice(base, std::min(kChunkSize, descs.size() - base));
+    size_t n = chunk.size();
+
+    chunkObjs.clear();
+    for (size_t i = 0; i < n; ++i) {
+      StringRef savedPath = saver().save(chunk[i].path);
+      ObjFile *obj = make<ObjFile>(MemoryBufferRef("", savedPath),
+                                   chunk[i].modTime, "", /*lazy=*/false,
+                                   /*forceHidden=*/false, /*compatArch=*/true,
+                                   /*builtFromBitcode=*/false,
+                                   /*deferParse=*/true);
+      chunkObjs.push_back(obj);
+      outObjs.push_back(obj);
+    }
+
+    // Overlap Stage 1 (read-only mmap + header/section/symbol parsing) on
+    // workers with Stage 2 (CLI-order symbol registration) on the main thread
+    // so workers stay busy while symbols are registered.
+    std::vector<uint8_t> archMismatch(n, 0);
+    auto runStage1 = [&](size_t i) {
+      size_t fsz = static_cast<size_t>(chunk[i].fileSize);
+      SmallString<256> pathBuf(chunk[i].path);
+#if !_WIN32
+      readOk[i] =
+          chunkViews[i].mapFd(::open(pathBuf.c_str(), O_RDONLY), fsz) ? 1 : 0;
+#else
+      readOk[i] = 0;
+#endif
+      states[i].reset();
+      if (!readOk[i])
+        return;
+      const uint8_t *raw = chunkViews[i].data();
+      chunkObjs[i]->mb = MemoryBufferRef(
+          StringRef(reinterpret_cast<const char *>(raw), fsz),
+          chunkObjs[i]->getName());
+      const auto *hdr = reinterpret_cast<const mach_header_64 *>(raw);
+      if (hdr->cputype != static_cast<uint32_t>(target->cpuType) ||
+          (hdr->cpusubtype & ~CPU_SUBTYPE_MASK) != target->cpuSubtype) {
+        archMismatch[i] = 1;
+        return;
+      }
+      chunkObjs[i]->prepareParseStreamed<LP64>(states[i], dummyVec);
+    };
+    auto runStage2 = [&](size_t i) {
+      if (!readOk[i]) {
+        error("cannot open " + chunk[i].path);
+        chunkObjs[i] = nullptr;
+        return;
+      }
+      if (archMismatch[i]) {
+        if (chunkObjs[i]->checkCompat<LP64>())
+          chunkObjs[i]->prepareParseStreamed<LP64>(states[i], dummyVec);
+      }
+      if (states[i].fallbackMb)
+        make<std::unique_ptr<MemoryBuffer>>(std::move(states[i].fallbackMb));
+      chunkObjs[i]->registerParsedSymbols(states[i]);
+      if (config->printEachFile)
+        message(toString(chunkObjs[i]));
+      inputFiles.insert(chunkObjs[i]);
+    };
+
+    size_t maxThreads = parallel::strategy.compute_thread_count();
+    if (n > 1 && maxThreads > 1) {
+      std::atomic<size_t> nextS1{0};
+      auto s1Ready = std::make_unique<std::atomic<uint8_t>[]>(n);
+      for (size_t i = 0; i < n; ++i)
+        s1Ready[i].store(0, std::memory_order_relaxed);
+      auto tryClaimS1 = [&]() -> bool {
+        size_t idx = nextS1.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= n)
+          return false;
+        runStage1(idx);
+        s1Ready[idx].store(1, std::memory_order_release);
+        return true;
+      };
+      size_t numWorkers =
+          std::min<size_t>(n - 1, std::min<size_t>(maxThreads - 1, 11));
+      parallel::TaskGroup tg;
+      for (size_t w = 0; w < numWorkers; ++w)
+        tg.spawn([&]() {
+          while (tryClaimS1()) {
+          }
+        });
+      for (size_t i = 0; i < n; ++i) {
+        unsigned idle = 0;
+        while (s1Ready[i].load(std::memory_order_acquire) == 0) {
+          if (tryClaimS1()) {
+            idle = 0;
+          } else if (idle < 32) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+            ++idle;
+          } else {
+            std::this_thread::yield();
+          }
+        }
+        runStage2(i);
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        runStage1(i);
+        runStage2(i);
+      }
+    }
+
+    parallelFor(0, n, [&](size_t i) {
+      if (chunkObjs[i])
+        chunkObjs[i]->finishStreamedParallel<LP64>(
+            states[i],
+            ArrayRef<uint8_t>(chunkViews[i].data(),
+                              static_cast<size_t>(chunk[i].fileSize)));
+    });
+
+    for (size_t i = 0; i < n; ++i)
+      if (chunkObjs[i])
+        chunkObjs[i]->finishEhAndDebug(states[i]);
+
+    for (size_t i = 0; i < n; ++i)
+      chunkViews[i].reset();
+  }
+}
+
 SmallVector<StringRef> macho::unprocessedLCLinkerOptions;
 ObjFile::ObjFile(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
                  bool lazy, bool forceHidden, bool compatArch,
-                 bool builtFromBitcode)
+                 bool builtFromBitcode, bool deferParse)
     : InputFile(ObjKind, mb, lazy), modTime(modTime), forceHidden(forceHidden),
       builtFromBitcode(builtFromBitcode) {
   this->archiveName = std::string(archiveName);
   this->compatArch = compatArch;
+  if (deferParse)
+    return;
   if (lazy) {
     if (target->wordSize == 8)
       parseLazy<LP64>();
@@ -1155,11 +2030,6 @@ ObjFile::ObjFile(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
     else
       parse<ILP32>();
   }
-}
-
-static bool isUnwindSection(const Section &sec) {
-  return sec.name == section_names::compactUnwind ||
-         sec.name == section_names::ehFrame;
 }
 
 template <class LP> void ObjFile::parse() {
@@ -1309,6 +2179,8 @@ template <class LP> void ObjFile::parseDeferredRelocationsImpl() {
 }
 
 void ObjFile::parseDeferredRelocations() {
+  if (relocationsParsed)
+    return;
   if (target->wordSize == 8)
     parseDeferredRelocationsImpl<LP64>();
   else
@@ -1316,6 +2188,16 @@ void ObjFile::parseDeferredRelocations() {
 }
 
 void macho::parseDeferredRelocations() {
+  bool anyPending = false;
+  for (InputFile *file : inputFiles) {
+    if (auto *objFile = dyn_cast<ObjFile>(file);
+        objFile && !objFile->relocationsParsed) {
+      anyPending = true;
+      break;
+    }
+  }
+  if (!anyPending)
+    return;
   TimeTraceScope timeScope("Parse relocations");
   parallelForEachFineGrained(inputFiles, [](InputFile *file) {
     if (auto *objFile = dyn_cast<ObjFile>(file))
@@ -1324,6 +2206,8 @@ void macho::parseDeferredRelocations() {
 }
 
 ArrayRef<data_in_code_entry> ObjFile::getDataInCode() const {
+  if (isStreamed)
+    return ownedDataInCode;
   const auto *buf = reinterpret_cast<const uint8_t *>(mb.getBufferStart());
   const load_command *cmd = findCommand(buf, LC_DATA_IN_CODE);
   if (!cmd)
@@ -1334,6 +2218,8 @@ ArrayRef<data_in_code_entry> ObjFile::getDataInCode() const {
 }
 
 ArrayRef<uint8_t> ObjFile::getOptimizationHints() const {
+  if (isStreamed)
+    return ownedLoh;
   const auto *buf = reinterpret_cast<const uint8_t *>(mb.getBufferStart());
   if (auto *cmd =
           findCommand<linkedit_data_command>(buf, LC_LINKER_OPTIMIZATION_HINT))
@@ -1342,6 +2228,7 @@ ArrayRef<uint8_t> ObjFile::getOptimizationHints() const {
 }
 
 // Create pointers from symbols to their associated compact unwind entries.
+template <bool ThreadLocal>
 void ObjFile::registerCompactUnwind(Section &compactUnwindSection) {
   for (const Subsection &subsection : compactUnwindSection.subsections) {
     ConcatInputSection *isec = cast<ConcatInputSection>(subsection.isec);
@@ -1379,6 +2266,11 @@ void ObjFile::registerCompactUnwind(Section &compactUnwindSection) {
       Relocation &r = *it;
       // CUE::functionAddress is at offset 0. Skip personality & LSDA relocs.
       if (r.offset != 0) {
+        if (r.offset == target->wordSize + 8) {
+          if (auto *sym = dyn_cast_if_present<Symbol *>(r.referent))
+            if (auto *d = dyn_cast<Defined>(sym); d && !d->isExternal())
+              hasLocalPersonality = true;
+        }
         ++it;
         continue;
       }
@@ -1420,14 +2312,22 @@ void ObjFile::registerCompactUnwind(Section &compactUnwindSection) {
           continue;
         }
 
-        d = make<Defined>(saver().save(Twine("Lcu.") + referentIsec->getName() +
-                                       "." + Twine::utohexstr(add)),
-                          this, referentIsec, add,
-                          /*size=*/0, /*isWeakDef=*/false,
-                          /*isExternal=*/false, /*isPrivateExtern=*/false,
-                          /*includeInSymtab=*/false,
-                          /*isReferencedDynamically=*/false,
-                          /*noDeadStrip=*/false);
+        StringRef synthName;
+        if constexpr (ThreadLocal) {
+          StringSaver tlSaver(bAllocThreadLocal());
+          synthName = tlSaver.save(Twine("Lcu.") + referentIsec->getName() +
+                                   "." + Twine::utohexstr(add));
+        } else {
+          synthName = saver().save(Twine("Lcu.") + referentIsec->getName() +
+                                   "." + Twine::utohexstr(add));
+        }
+        d = allocObj<ThreadLocal, Defined>(
+            synthName, this, referentIsec, add,
+            /*size=*/0, /*isWeakDef=*/false,
+            /*isExternal=*/false, /*isPrivateExtern=*/false,
+            /*includeInSymtab=*/false,
+            /*isReferencedDynamically=*/false,
+            /*noDeadStrip=*/false);
         // Also add to the file-level symbol list so that scanSymbols() in
         // Writer picks it up and registers it with UnwindInfoSection.
         symbols.push_back(d);
@@ -1795,13 +2695,15 @@ lld::DWARFCache *ObjFile::getDwarf() {
   return dwarfCache.get();
 }
 // The path can point to either a dylib or a .tbd file.
-static DylibFile *loadDylib(StringRef path, DylibFile *umbrella) {
+static DylibFile *loadDylib(StringRef path, DylibFile *umbrella,
+                            bool onlyExistingInSymtab = false) {
   std::optional<MemoryBufferRef> mbref = readFile(path);
   if (!mbref) {
     error("could not read dylib file at " + path);
     return nullptr;
   }
-  return loadDylib(*mbref, umbrella);
+  return loadDylib(*mbref, umbrella, /*isBundleLoader=*/false,
+                   /*explicitlyLinked=*/false, onlyExistingInSymtab);
 }
 
 // TBD files are parsed into a series of TAPI documents (InterfaceFiles), with
@@ -1814,7 +2716,8 @@ static DylibFile *loadDylib(StringRef path, DylibFile *umbrella) {
 // Re-exports can either refer to on-disk files, or to documents within .tbd
 // files.
 static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
-                            const InterfaceFile *currentTopLevelTapi) {
+                            const InterfaceFile *currentTopLevelTapi,
+                            bool onlyExistingInSymtab = false) {
   // Search order:
   // 1. Install name basename in -F / -L directories.
   {
@@ -1833,11 +2736,11 @@ static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
         path::append(candidate, frameworkPath);
         if (std::optional<StringRef> dylibPath =
                 resolveDylibPath(candidate.str()))
-          return loadDylib(*dylibPath, umbrella);
+          return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
       }
     } else if (std::optional<StringRef> dylibPath = findPathCombination(
                    stem, config->librarySearchPaths, {".tbd", ".dylib", ".so"}))
-      return loadDylib(*dylibPath, umbrella);
+      return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
   }
 
   // 2. As absolute path.
@@ -1845,7 +2748,7 @@ static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
     for (StringRef root : config->systemLibraryRoots)
       if (std::optional<StringRef> dylibPath =
               resolveDylibPath((root + path).str()))
-        return loadDylib(*dylibPath, umbrella);
+        return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
 
   // 3. As relative path.
 
@@ -1874,7 +2777,7 @@ static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
       }
       path::append(newPath, rpath, path.drop_front(strlen("@rpath/")));
       if (std::optional<StringRef> dylibPath = resolveDylibPath(newPath.str()))
-        return loadDylib(*dylibPath, umbrella);
+        return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
     }
     // If not found in umbrella, try the rpaths specified via -rpath too.
     for (StringRef rpath : config->runtimePaths) {
@@ -1885,7 +2788,7 @@ static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
       }
       path::append(newPath, rpath, path.drop_front(strlen("@rpath/")));
       if (std::optional<StringRef> dylibPath = resolveDylibPath(newPath.str()))
-        return loadDylib(*dylibPath, umbrella);
+        return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
     }
   }
 
@@ -1896,15 +2799,16 @@ static DylibFile *findDylib(StringRef path, DylibFile *umbrella,
       assert(child.documents().empty());
       if (path == child.getInstallName()) {
         auto *file = make<DylibFile>(child, umbrella, /*isBundleLoader=*/false,
-                                     /*explicitlyLinked=*/false);
-        file->parseReexports(child);
+                                     /*explicitlyLinked=*/false,
+                                     onlyExistingInSymtab);
+        file->parseReexports(child, onlyExistingInSymtab);
         return file;
       }
     }
   }
 
   if (std::optional<StringRef> dylibPath = resolveDylibPath(path))
-    return loadDylib(*dylibPath, umbrella);
+    return loadDylib(*dylibPath, umbrella, onlyExistingInSymtab);
 
   return nullptr;
 }
@@ -1930,13 +2834,16 @@ static bool isImplicitlyLinked(StringRef path) {
 }
 
 void DylibFile::loadReexport(StringRef path, DylibFile *umbrella,
-                         const InterfaceFile *currentTopLevelTapi) {
-  DylibFile *reexport = findDylib(path, umbrella, currentTopLevelTapi);
+                             const InterfaceFile *currentTopLevelTapi,
+                             bool onlyExistingInSymtab) {
+  DylibFile *reexport =
+      findDylib(path, umbrella, currentTopLevelTapi, onlyExistingInSymtab);
   if (!reexport) {
     // If not found in umbrella, retry since some rpaths might have been
     // defined in "this" dylib (which contains the LC_REEXPORT_DYLIB cmd) and
     // not in the umbrella.
-    DylibFile *reexport2 = findDylib(path, this, currentTopLevelTapi);
+    DylibFile *reexport2 =
+        findDylib(path, this, currentTopLevelTapi, onlyExistingInSymtab);
     if (!reexport2) {
       error(toString(this) + ": unable to locate re-export with install name " +
             path);
@@ -1945,7 +2852,8 @@ void DylibFile::loadReexport(StringRef path, DylibFile *umbrella,
 }
 
 DylibFile::DylibFile(MemoryBufferRef mb, DylibFile *umbrella,
-                     bool isBundleLoader, bool explicitlyLinked)
+                     bool isBundleLoader, bool explicitlyLinked,
+                     bool onlyExistingInSymtab)
     : InputFile(DylibKind, mb), refState(RefState::Unreferenced),
       explicitlyLinked(explicitlyLinked), isBundleLoader(isBundleLoader) {
   assert(!isBundleLoader || !umbrella);
@@ -2011,16 +2919,25 @@ DylibFile::DylibFile(MemoryBufferRef mb, DylibFile *umbrella,
   }
 
   if (dyldInfo) {
-    parseExportedSymbols(dyldInfo->export_off, dyldInfo->export_size);
+    parseExportedSymbols(dyldInfo->export_off, dyldInfo->export_size,
+                         onlyExistingInSymtab);
   } else if (exportsTrie) {
-    parseExportedSymbols(exportsTrie->dataoff, exportsTrie->datasize);
+    parseExportedSymbols(exportsTrie->dataoff, exportsTrie->datasize,
+                         onlyExistingInSymtab);
   } else {
     error("No LC_DYLD_INFO_ONLY or LC_DYLD_EXPORTS_TRIE found in " +
           toString(this));
   }
 }
 
-void DylibFile::parseExportedSymbols(uint32_t offset, uint32_t size) {
+static bool shouldInsertDylibSym(StringRef name, bool onlyExistingInSymtab) {
+  if (!onlyExistingInSymtab)
+    return true;
+  return symtab->find(name) != nullptr || name == "dyld_stub_binder";
+}
+
+void DylibFile::parseExportedSymbols(uint32_t offset, uint32_t size,
+                                     bool onlyExistingInSymtab) {
   struct TrieEntry {
     StringRef name;
     uint64_t flags;
@@ -2028,13 +2945,19 @@ void DylibFile::parseExportedSymbols(uint32_t offset, uint32_t size) {
 
   auto *buf = reinterpret_cast<const uint8_t *>(mb.getBufferStart());
   std::vector<TrieEntry> entries;
+  SmallString<128> nameBuf;
   // Find all the $ld$* symbols to process first.
   parseTrie(toString(this), buf + offset, size,
             [&](const Twine &name, uint64_t flags) {
-              StringRef savedName = saver().save(name);
-              if (handleLDSymbol(savedName))
+              nameBuf.clear();
+              StringRef nameStr = name.toStringRef(nameBuf);
+              if (nameStr.starts_with("$ld$")) {
+                handleLDSymbol(saver().save(nameStr), onlyExistingInSymtab);
                 return;
-              entries.push_back({savedName, flags});
+              }
+              if (!shouldInsertDylibSym(nameStr, onlyExistingInSymtab))
+                return;
+              entries.push_back({saver().save(nameStr), flags});
             });
 
   // Process the "normal" symbols.
@@ -2050,7 +2973,8 @@ void DylibFile::parseExportedSymbols(uint32_t offset, uint32_t size) {
   }
 }
 
-void DylibFile::parseLoadCommands(MemoryBufferRef mb) {
+void DylibFile::parseLoadCommands(MemoryBufferRef mb,
+                                  bool onlyExistingInSymtab) {
   auto *hdr = reinterpret_cast<const mach_header *>(mb.getBufferStart());
   const uint8_t *p = reinterpret_cast<const uint8_t *>(mb.getBufferStart()) +
                      target->headerSize;
@@ -2063,7 +2987,7 @@ void DylibFile::parseLoadCommands(MemoryBufferRef mb) {
       const auto *c = reinterpret_cast<const dylib_command *>(cmd);
       StringRef reexportPath =
           reinterpret_cast<const char *>(c) + read32le(&c->dylib.name);
-      loadReexport(reexportPath, exportingFile, nullptr);
+      loadReexport(reexportPath, exportingFile, nullptr, onlyExistingInSymtab);
     }
 
     // FIXME: What about LC_LOAD_UPWARD_DYLIB, LC_LAZY_LOAD_DYLIB,
@@ -2074,7 +2998,8 @@ void DylibFile::parseLoadCommands(MemoryBufferRef mb) {
       const auto *c = reinterpret_cast<const dylib_command *>(cmd);
       StringRef dylibPath =
           reinterpret_cast<const char *>(c) + read32le(&c->dylib.name);
-      DylibFile *dylib = findDylib(dylibPath, umbrella, nullptr);
+      DylibFile *dylib =
+          findDylib(dylibPath, umbrella, nullptr, onlyExistingInSymtab);
       if (!dylib)
         error(Twine("unable to locate library '") + dylibPath +
               "' loaded from '" + toString(this) + "' for -flat_namespace");
@@ -2101,20 +3026,22 @@ static bool isArchABICompatible(ArchitectureSet archSet,
   });
 }
 
-static bool skipPlatformCheckForCatalyst(const InterfaceFile &interface,
-                                         bool explicitlyLinked) {
+template <class TargetRange>
+static bool skipPlatformCheckForCatalystTargets(const TargetRange &targets,
+                                                bool explicitlyLinked) {
   // Catalyst outputs can link against implicitly linked macOS-only libraries.
   if (config->platform() != PLATFORM_MACCATALYST || explicitlyLinked)
     return false;
   ArchitectureSet macOSArchs;
-  for (const auto &target : interface.targets())
+  for (const auto &target : targets)
     if (target.Platform == PLATFORM_MACOS)
       macOSArchs.set(target.Arch);
   return isArchABICompatible(macOSArchs, config->arch());
 }
 
-static bool isTargetPlatformArchCompatible(
-    InterfaceFile::const_target_range interfaceTargets, Target target) {
+template <class TargetRange>
+static bool isTargetPlatformArchCompatible(const TargetRange &interfaceTargets,
+                                           llvm::MachO::Target target) {
   if (is_contained(interfaceTargets, target))
     return true;
 
@@ -2131,51 +3058,15 @@ static bool isTargetPlatformArchCompatible(
   return isArchABICompatible(archSet, target.Arch);
 }
 
-DylibFile::DylibFile(const InterfaceFile &interface, DylibFile *umbrella,
-                     bool isBundleLoader, bool explicitlyLinked)
-    : InputFile(DylibKind, interface), refState(RefState::Unreferenced),
-      explicitlyLinked(explicitlyLinked), isBundleLoader(isBundleLoader) {
-  // FIXME: Add test for the missing TBD code path.
-
-  if (umbrella == nullptr)
-    umbrella = this;
-  this->umbrella = umbrella;
-
-  installName = saver().save(interface.getInstallName());
-  compatibilityVersion = interface.getCompatibilityVersion().rawValue();
-  currentVersion = interface.getCurrentVersion().rawValue();
-  for (const auto &rpath : interface.rpaths())
-    if (rpath.first == config->platformInfo.target)
-      rpaths.push_back(saver().save(rpath.second));
-
-  if (config->printEachFile)
-    message(toString(this));
-  inputFiles.insert(this);
-
-  if (!is_contained(skipPlatformChecks, installName) &&
-      !isTargetPlatformArchCompatible(interface.targets(),
-                                      config->platformInfo.target) &&
-      !skipPlatformCheckForCatalyst(interface, explicitlyLinked)) {
-    error(toString(this) + " is incompatible with " +
-          std::string(config->platformInfo.target));
-    return;
-  }
-
-  checkAppExtensionSafety(interface.isApplicationExtensionSafe());
-
-  bool canBeImplicitlyLinked = interface.allowableClients().size() == 0;
-  exportingFile = (canBeImplicitlyLinked && isImplicitlyLinked(installName))
-                      ? this
-                      : umbrella;
-
-  if (!canBeImplicitlyLinked)
-    for (const auto &allowableClient : interface.allowableClients())
-      allowableClients.push_back(
-          *make<std::string>(allowableClient.getInstallName().data()));
-
+void DylibFile::populateInterfaceSymbols(const InterfaceFile &interface,
+                                         bool onlyExistingInSymtab) {
   auto addSymbol = [&](const llvm::MachO::Symbol &symbol,
                        const Twine &name) -> void {
-    StringRef savedName = saver().save(name);
+    SmallString<128> tmp;
+    StringRef nameRef = name.toStringRef(tmp);
+    if (!shouldInsertDylibSym(nameRef, onlyExistingInSymtab))
+      return;
+    StringRef savedName = saver().save(nameRef);
     if (exportingFile->hiddenSymbols.contains(CachedHashStringRef(savedName)))
       return;
 
@@ -2185,19 +3076,26 @@ DylibFile::DylibFile(const InterfaceFile &interface, DylibFile *umbrella,
   };
 
   std::vector<const llvm::MachO::Symbol *> normalSymbols;
-  normalSymbols.reserve(interface.symbolsCount());
+  if (!onlyExistingInSymtab)
+    normalSymbols.reserve(interface.symbolsCount());
   for (const auto *symbol : interface.symbols()) {
     if (!isArchABICompatible(symbol->getArchitectures(), config->arch()))
       continue;
-    if (handleLDSymbol(symbol->getName()))
+    if (handleLDSymbol(symbol->getName(), onlyExistingInSymtab))
       continue;
 
     switch (symbol->getKind()) {
     case EncodeKind::GlobalSymbol:
+      if (onlyExistingInSymtab &&
+          !shouldInsertDylibSym(symbol->getName(), true))
+        continue;
+      normalSymbols.push_back(symbol);
+      break;
     case EncodeKind::ObjectiveCClass:
     case EncodeKind::ObjectiveCClassEHType:
     case EncodeKind::ObjectiveCInstanceVariable:
       normalSymbols.push_back(symbol);
+      break;
     }
   }
   // interface.symbols() order is non-deterministic.
@@ -2226,6 +3124,879 @@ DylibFile::DylibFile(const InterfaceFile &interface, DylibFile *umbrella,
   }
 }
 
+DylibFile::DylibFile(const InterfaceFile &interface, DylibFile *umbrella,
+                     bool isBundleLoader, bool explicitlyLinked,
+                     bool onlyExistingInSymtab)
+    : InputFile(DylibKind, interface), refState(RefState::Unreferenced),
+      explicitlyLinked(explicitlyLinked), isBundleLoader(isBundleLoader) {
+  // FIXME: Add test for the missing TBD code path.
+
+  if (umbrella == nullptr)
+    umbrella = this;
+  this->umbrella = umbrella;
+
+  installName = saver().save(interface.getInstallName());
+  compatibilityVersion = interface.getCompatibilityVersion().rawValue();
+  currentVersion = interface.getCurrentVersion().rawValue();
+  for (const auto &rpath : interface.rpaths())
+    if (rpath.first == config->platformInfo.target)
+      rpaths.push_back(saver().save(rpath.second));
+
+  if (config->printEachFile)
+    message(toString(this));
+  inputFiles.insert(this);
+
+  if (!is_contained(skipPlatformChecks, installName) &&
+      !isTargetPlatformArchCompatible(interface.targets(),
+                                      config->platformInfo.target) &&
+      !skipPlatformCheckForCatalystTargets(interface.targets(),
+                                           explicitlyLinked)) {
+    error(toString(this) + " is incompatible with " +
+          std::string(config->platformInfo.target));
+    return;
+  }
+
+  checkAppExtensionSafety(interface.isApplicationExtensionSafe());
+
+  bool canBeImplicitlyLinked = interface.allowableClients().size() == 0;
+  exportingFile = (canBeImplicitlyLinked && isImplicitlyLinked(installName))
+                      ? this
+                      : umbrella;
+
+  if (!canBeImplicitlyLinked)
+    for (const auto &allowableClient : interface.allowableClients())
+      allowableClients.push_back(
+          *make<std::string>(allowableClient.getInstallName().data()));
+
+  populateInterfaceSymbols(interface, onlyExistingInSymtab);
+}
+
+// Fast zero-AST streaming parser for TBD v4 files (`--- !tapi-tbd` with
+// `tbd-version: 4`). Falls back transparently to TextAPIReader::get() on any
+// unrecognized syntax, key, version, or quoting construct.
+namespace lld::macho {
+struct FastTBDSymbolList {
+  EncodeKind kind;
+  bool isWeak = false;
+  bool isTlv = false;
+  StringRef rawList;
+};
+
+struct FastTBDReexport {
+  SmallVector<llvm::MachO::Target, 8> targets;
+  SmallVector<StringRef, 8> libraries;
+};
+
+struct FastTBDDoc {
+  SmallVector<llvm::MachO::Target, 8> targets;
+  StringRef installName;
+  uint32_t currentVersion = PackedVersion(1, 0, 0).rawValue();
+  uint32_t compatibilityVersion = PackedVersion(1, 0, 0).rawValue();
+  bool isAppExtSafe = true;
+  SmallVector<StringRef, 4> allowableClients;
+  SmallVector<FastTBDReexport, 2> reexportedLibraries;
+  SmallVector<FastTBDSymbolList, 8> symbolLists;
+  std::vector<std::string> ownedStrings;
+
+  StringRef ownString(std::string s) {
+    ownedStrings.push_back(std::move(s));
+    return ownedStrings.back();
+  }
+};
+
+struct FastTBDFile {
+  MemoryBufferRef mb;
+  std::vector<FastTBDDoc> docs;
+  DenseMap<StringRef, size_t> subDocMap;
+};
+} // namespace lld::macho
+
+static inline void skipHWS(const char *&p, const char *end) {
+  while (p < end && (*p == ' ' || *p == '\t'))
+    ++p;
+}
+
+static inline void skipToEOL(const char *&p, const char *end) {
+  const char *nl = static_cast<const char *>(memchr(p, '\n', end - p));
+  p = nl ? nl + 1 : end;
+}
+
+static bool skipRestOfLineIfCommentOrWS(const char *&p, const char *end) {
+  skipHWS(p, end);
+  if (p < end && *p == '\r')
+    ++p;
+  if (p == end)
+    return true;
+  if (*p == '\n') {
+    ++p;
+    return true;
+  }
+  if (*p == '#') {
+    skipToEOL(p, end);
+    return true;
+  }
+  return false;
+}
+
+static bool parseFastScalarLine(const char *&p, const char *end,
+                                FastTBDDoc &doc, StringRef &out) {
+  skipHWS(p, end);
+  if (p == end || *p == '\n' || *p == '\r' || *p == '#' || *p == '"')
+    return false;
+  if (*p == '\'') {
+    ++p;
+    const char *start = p;
+    bool hasEscaped = false;
+    while (p < end) {
+      if (*p == '\n' || *p == '\r')
+        return false;
+      if (*p == '\'') {
+        if (p + 1 < end && p[1] == '\'') {
+          hasEscaped = true;
+          p += 2;
+          continue;
+        }
+        if (!hasEscaped) {
+          out = StringRef(start, p - start);
+        } else {
+          std::string unescaped;
+          unescaped.reserve(p - start);
+          for (const char *q = start; q < p; ++q) {
+            unescaped.push_back(*q);
+            if (*q == '\'' && q + 1 < p && q[1] == '\'')
+              ++q;
+          }
+          out = doc.ownString(std::move(unescaped));
+        }
+        ++p;
+        return skipRestOfLineIfCommentOrWS(p, end);
+      }
+      ++p;
+    }
+    return false;
+  }
+
+  const char *start = p;
+  while (p < end && *p != '\n' && *p != '\r' && *p != '#') {
+    char c = *p;
+    if (c == '[' || c == ']' || c == '{' || c == '}' || c == '"' || c == '\'' ||
+        c == '\\')
+      return false;
+    ++p;
+  }
+  const char *valEnd = p;
+  while (valEnd > start && (valEnd[-1] == ' ' || valEnd[-1] == '\t'))
+    --valEnd;
+  if (valEnd == start)
+    return false;
+  out = StringRef(start, valEnd - start);
+  return skipRestOfLineIfCommentOrWS(p, end);
+}
+
+static bool scanFlowListRaw(const char *&p, const char *end, StringRef &body) {
+  skipHWS(p, end);
+  if (p == end || *p != '[')
+    return false;
+  ++p;
+  const char *bodyStart = p;
+  while (p < end) {
+    char c = *p;
+    if (c == ']') {
+      body = StringRef(bodyStart, p - bodyStart);
+      ++p;
+      return skipRestOfLineIfCommentOrWS(p, end);
+    }
+    if (c == '\'') {
+      ++p;
+      while (p < end) {
+        if (*p == '\n' || *p == '\r')
+          return false;
+        if (*p == '\'') {
+          if (p + 1 < end && p[1] == '\'') {
+            p += 2;
+            continue;
+          }
+          ++p;
+          break;
+        }
+        ++p;
+      }
+      continue;
+    }
+    if (c == '#') {
+      skipToEOL(p, end);
+      continue;
+    }
+    if (c == '"' || c == '[' || c == '{' || c == '}' || c == '\\')
+      return false;
+    ++p;
+  }
+  return false;
+}
+
+template <class Fn>
+static bool forEachFlowListItem(StringRef body, Fn &&fn) {
+  const char *p = body.data();
+  const char *end = p + body.size();
+  SmallString<128> unescaped;
+  while (p < end) {
+    while (p < end &&
+           (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ','))
+      ++p;
+    if (p == end)
+      break;
+    if (*p == '#') {
+      skipToEOL(p, end);
+      continue;
+    }
+    if (*p == '\'') {
+      ++p;
+      const char *start = p;
+      bool hasEscaped = false;
+      while (p < end) {
+        if (*p == '\n' || *p == '\r')
+          return false;
+        if (*p == '\'') {
+          if (p + 1 < end && p[1] == '\'') {
+            hasEscaped = true;
+            p += 2;
+            continue;
+          }
+          if (!hasEscaped) {
+            if (!fn(StringRef(start, p - start), false))
+              return false;
+          } else {
+            unescaped.clear();
+            for (const char *q = start; q < p; ++q) {
+              unescaped.push_back(*q);
+              if (*q == '\'' && q + 1 < p && q[1] == '\'')
+                ++q;
+            }
+            if (!fn(StringRef(unescaped), true))
+              return false;
+          }
+          ++p;
+          break;
+        }
+        ++p;
+      }
+      while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        ++p;
+      if (p < end && *p != ',' && *p != '#')
+        return false;
+      if (p < end && *p == ',')
+        ++p;
+      continue;
+    }
+
+    const char *start = p;
+    while (p < end && *p != ',' && *p != '\n' && *p != '\r') {
+      char c = *p;
+      if (c == '"' || c == '\'' || c == '[' || c == ']' || c == '{' ||
+          c == '}' || c == '\\')
+        return false;
+      if (c == '#' && p > start && (p[-1] == ' ' || p[-1] == '\t'))
+        break;
+      ++p;
+    }
+    const char *tokEnd = p;
+    while (tokEnd > start && (tokEnd[-1] == ' ' || tokEnd[-1] == '\t'))
+      --tokEnd;
+    if (tokEnd == start)
+      return false;
+    if (!fn(StringRef(start, tokEnd - start), false))
+      return false;
+    if (p < end && *p == ',')
+      ++p;
+  }
+  return true;
+}
+
+static bool parseTargetList(StringRef body,
+                            SmallVectorImpl<llvm::MachO::Target> &targets) {
+  return forEachFlowListItem(body, [&](StringRef tok, bool) -> bool {
+    Expected<llvm::MachO::Target> t = llvm::MachO::Target::create(tok);
+    if (!t) {
+      llvm::consumeError(t.takeError());
+      return false;
+    }
+    if (t->isValid())
+      targets.push_back(*t);
+    return true;
+  });
+}
+
+static bool skipIndentedBlock(const char *&p, const char *end) {
+  while (p < end) {
+    const char *lineStart = p;
+    skipHWS(p, end);
+    if (p == end)
+      return true;
+    if (*p == '\n' || *p == '\r' || *p == '#') {
+      skipToEOL(p, end);
+      continue;
+    }
+    if (p == lineStart)
+      return true; // back to column 0
+    skipToEOL(p, end);
+  }
+  return true;
+}
+
+static bool tryParseFastTBDv4(MemoryBufferRef mbref, FastTBDFile &out) {
+  StringRef buf = mbref.getBuffer();
+  const char *p = buf.data();
+  const char *end = p + buf.size();
+  out.mb = mbref;
+
+  auto skipBlankLines = [&]() {
+    while (p < end) {
+      const char *ls = p;
+      skipHWS(p, end);
+      if (p < end && (*p == '\n' || *p == '\r' || *p == '#')) {
+        skipToEOL(p, end);
+        continue;
+      }
+      p = ls;
+      break;
+    }
+  };
+
+  auto checkDocHeader = [&]() -> bool {
+    static constexpr StringRef kHdr = "--- !tapi-tbd";
+    if (static_cast<size_t>(end - p) < kHdr.size() ||
+        StringRef(p, kHdr.size()) != kHdr)
+      return false;
+    p += kHdr.size();
+    // Reject --- !tapi-tbd-v2 / -v3 etc.
+    if (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+      return false;
+    return skipRestOfLineIfCommentOrWS(p, end);
+  };
+
+  skipBlankLines();
+  if (!checkDocHeader())
+    return false;
+
+  bool seenEllipsis = false;
+  while (p < end) {
+    out.docs.emplace_back();
+    FastTBDDoc &doc = out.docs.back();
+    bool seenVersion = false;
+    bool seenTargets = false;
+    bool seenInstallName = false;
+    bool nextDoc = false;
+
+    while (p < end) {
+      skipBlankLines();
+      if (p == end)
+        return false;
+
+      if (end - p >= 3 && p[0] == '.' && p[1] == '.' && p[2] == '.') {
+        p += 3;
+        if (!skipRestOfLineIfCommentOrWS(p, end))
+          return false;
+        skipBlankLines();
+        if (p != end)
+          return false;
+        seenEllipsis = true;
+        break;
+      }
+      if (end - p >= 3 && p[0] == '-' && p[1] == '-' && p[2] == '-') {
+        if (!checkDocHeader())
+          return false;
+        nextDoc = true;
+        break;
+      }
+
+      if (*p == ' ' || *p == '\t')
+        return false;
+
+      const char *keyStart = p;
+      while (p < end && *p != ':' && *p != '\n' && *p != '\r')
+        ++p;
+      if (p == end || *p != ':')
+        return false;
+      StringRef key(keyStart, p - keyStart);
+      ++p; // consume ':'
+
+      if (key == "tbd-version") {
+        StringRef val;
+        if (!parseFastScalarLine(p, end, doc, val) || val != "4")
+          return false;
+        seenVersion = true;
+      } else if (key == "targets") {
+        StringRef body;
+        if (!scanFlowListRaw(p, end, body) ||
+            !parseTargetList(body, doc.targets))
+          return false;
+        seenTargets = true;
+      } else if (key == "install-name") {
+        if (!parseFastScalarLine(p, end, doc, doc.installName))
+          return false;
+        seenInstallName = true;
+      } else if (key == "current-version") {
+        StringRef val;
+        PackedVersion pv;
+        if (!parseFastScalarLine(p, end, doc, val) || !pv.parse32(val))
+          return false;
+        doc.currentVersion = pv.rawValue();
+      } else if (key == "compatibility-version") {
+        StringRef val;
+        PackedVersion pv;
+        if (!parseFastScalarLine(p, end, doc, val) || !pv.parse32(val))
+          return false;
+        doc.compatibilityVersion = pv.rawValue();
+      } else if (key == "flags") {
+        StringRef body;
+        if (!scanFlowListRaw(p, end, body))
+          return false;
+        bool ok = forEachFlowListItem(body, [&](StringRef tok, bool) -> bool {
+          if (tok == "not_app_extension_safe") {
+            doc.isAppExtSafe = false;
+            return true;
+          }
+          if (tok == "flat_namespace" || tok == "installapi" ||
+              tok == "os_lib_not_for_shared_cache")
+            return true;
+          return false;
+        });
+        if (!ok)
+          return false;
+      } else if (key == "swift-abi-version") {
+        StringRef val;
+        if (!parseFastScalarLine(p, end, doc, val))
+          return false;
+      } else if (key == "uuids" || key == "parent-umbrella") {
+        skipHWS(p, end);
+        if (p < end && *p == '[') {
+          StringRef body;
+          if (!scanFlowListRaw(p, end, body))
+            return false;
+        } else {
+          if (!skipRestOfLineIfCommentOrWS(p, end))
+            return false;
+          if (!skipIndentedBlock(p, end))
+            return false;
+        }
+      } else if (key == "allowable-clients" || key == "reexported-libraries") {
+        bool isClients = (key == "allowable-clients");
+        if (!skipRestOfLineIfCommentOrWS(p, end))
+          return false;
+        SmallVector<llvm::MachO::Target, 8> curTargets;
+        SmallVector<StringRef, 8> curVals;
+        bool inItem = false;
+        auto flushItem = [&]() {
+          if (!inItem)
+            return;
+          if (isClients) {
+            doc.allowableClients.append(curVals.begin(), curVals.end());
+          } else if (!curTargets.empty() && !curVals.empty()) {
+            doc.reexportedLibraries.push_back(
+                {std::move(curTargets), std::move(curVals)});
+          }
+          curTargets.clear();
+          curVals.clear();
+          inItem = false;
+        };
+
+        while (p < end) {
+          const char *lineStart = p;
+          skipHWS(p, end);
+          if (p == end)
+            break;
+          if (*p == '\n' || *p == '\r' || *p == '#') {
+            skipToEOL(p, end);
+            continue;
+          }
+          if (p == lineStart)
+            break; // next top-level key
+          if (*p == '-') {
+            flushItem();
+            inItem = true;
+            ++p;
+            if (p == end || (*p != ' ' && *p != '\t'))
+              return false;
+            skipHWS(p, end);
+          } else if (!inItem) {
+            return false;
+          }
+          const char *skStart = p;
+          while (p < end && *p != ':' && *p != '\n' && *p != '\r')
+            ++p;
+          if (p == end || *p != ':')
+            return false;
+          StringRef subKey(skStart, p - skStart);
+          ++p;
+          StringRef body;
+          if (!scanFlowListRaw(p, end, body))
+            return false;
+          if (subKey == "targets") {
+            if (!parseTargetList(body, curTargets))
+              return false;
+          } else if ((isClients && subKey == "clients") ||
+                     (!isClients && subKey == "libraries")) {
+            bool ok =
+                forEachFlowListItem(body, [&](StringRef tok, bool needSave) {
+                  curVals.push_back(needSave ? doc.ownString(tok.str()) : tok);
+                  return true;
+                });
+            if (!ok)
+              return false;
+          } else {
+            return false;
+          }
+        }
+        flushItem();
+      } else if (key == "exports" || key == "reexports") {
+        if (!skipRestOfLineIfCommentOrWS(p, end))
+          return false;
+        ArchitectureSet curArchs;
+        bool hasCurTargets = false;
+        SmallVector<FastTBDSymbolList, 4> curLists;
+        bool inItem = false;
+        auto flushItem = [&]() {
+          if (!inItem)
+            return;
+          if (hasCurTargets && !curArchs.empty() &&
+              isArchABICompatible(curArchs, config->arch()))
+            doc.symbolLists.append(curLists.begin(), curLists.end());
+          curArchs = ArchitectureSet();
+          hasCurTargets = false;
+          curLists.clear();
+          inItem = false;
+        };
+
+        while (p < end) {
+          const char *lineStart = p;
+          skipHWS(p, end);
+          if (p == end)
+            break;
+          if (*p == '\n' || *p == '\r' || *p == '#') {
+            skipToEOL(p, end);
+            continue;
+          }
+          if (p == lineStart)
+            break;
+          if (*p == '-') {
+            flushItem();
+            inItem = true;
+            ++p;
+            if (p == end || (*p != ' ' && *p != '\t'))
+              return false;
+            skipHWS(p, end);
+          } else if (!inItem) {
+            return false;
+          }
+          const char *skStart = p;
+          while (p < end && *p != ':' && *p != '\n' && *p != '\r')
+            ++p;
+          if (p == end || *p != ':')
+            return false;
+          StringRef subKey(skStart, p - skStart);
+          ++p;
+          StringRef body;
+          if (!scanFlowListRaw(p, end, body))
+            return false;
+          if (subKey == "targets") {
+            SmallVector<llvm::MachO::Target, 8> tlist;
+            if (!parseTargetList(body, tlist))
+              return false;
+            for (const auto &t : tlist)
+              curArchs.set(t.Arch);
+            hasCurTargets = true;
+          } else if (subKey == "symbols") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back(
+                  {EncodeKind::GlobalSymbol, false, false, body});
+          } else if (subKey == "weak-symbols") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back({EncodeKind::GlobalSymbol, true, false, body});
+          } else if (subKey == "thread-local-symbols") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back({EncodeKind::GlobalSymbol, false, true, body});
+          } else if (subKey == "objc-classes") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back(
+                  {EncodeKind::ObjectiveCClass, false, false, body});
+          } else if (subKey == "objc-eh-types") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back(
+                  {EncodeKind::ObjectiveCClassEHType, false, false, body});
+          } else if (subKey == "objc-ivars") {
+            if (!hasCurTargets || isArchABICompatible(curArchs, config->arch()))
+              curLists.push_back(
+                  {EncodeKind::ObjectiveCInstanceVariable, false, false, body});
+          } else {
+            return false;
+          }
+        }
+        flushItem();
+      } else {
+        return false;
+      }
+    }
+
+    if (!seenVersion || !seenTargets || !seenInstallName)
+      return false;
+    if (!nextDoc)
+      break;
+  }
+
+  if (!seenEllipsis || out.docs.empty())
+    return false;
+
+  for (size_t i = 1; i < out.docs.size(); ++i)
+    out.subDocMap.try_emplace(out.docs[i].installName, i);
+  return true;
+}
+
+void DylibFile::populateFastTBDSymbols(const FastTBDDoc &doc,
+                                       bool onlyExistingInSymtab) {
+  struct FastSym {
+    StringRef name;
+    bool isWeak;
+    bool isTlv;
+    bool needsSave;
+  };
+
+  // Pass 1: handle all $ld$* symbols first (they may hide symbols or change
+  // installName / create synthetic dylibs via $ld$previous$).
+  for (const FastTBDSymbolList &list : doc.symbolLists) {
+    if (list.kind != EncodeKind::GlobalSymbol)
+      continue;
+    forEachFlowListItem(list.rawList, [&](StringRef tok, bool needSave) {
+      if (tok.size() >= 4 && tok[0] == '$' && tok.starts_with("$ld$"))
+        handleLDSymbol(needSave ? saver().save(tok) : tok,
+                       onlyExistingInSymtab);
+      return true;
+    });
+  }
+
+  // Pass 2: collect matching normal symbols.
+  SmallVector<FastSym, 16> matched;
+  if (!onlyExistingInSymtab)
+    matched.reserve(256);
+
+  SmallString<128> objcNameBuf;
+  auto maybeAddPrefixed = [&](StringRef prefix, StringRef tok, bool isWeak,
+                              bool isTlv) {
+    objcNameBuf.clear();
+    objcNameBuf.append(prefix);
+    objcNameBuf.append(tok);
+    if (onlyExistingInSymtab && !shouldInsertDylibSym(objcNameBuf, true))
+      return;
+    matched.push_back({saver().save(StringRef(objcNameBuf)), isWeak, isTlv,
+                       /*needsSave=*/false});
+  };
+
+  for (const FastTBDSymbolList &list : doc.symbolLists) {
+    forEachFlowListItem(list.rawList, [&](StringRef tok, bool needSave) {
+      if (tok.size() >= 4 && tok[0] == '$' && tok.starts_with("$ld$"))
+        return true;
+      switch (list.kind) {
+      case EncodeKind::GlobalSymbol:
+        if (onlyExistingInSymtab && !shouldInsertDylibSym(tok, true))
+          return true;
+        matched.push_back({needSave ? saver().save(tok) : tok, list.isWeak,
+                           list.isTlv, /*needsSave=*/false});
+        break;
+      case EncodeKind::ObjectiveCClass:
+        maybeAddPrefixed(objc::symbol_names::klass, tok, list.isWeak,
+                         list.isTlv);
+        maybeAddPrefixed(objc::symbol_names::metaclass, tok, list.isWeak,
+                         list.isTlv);
+        break;
+      case EncodeKind::ObjectiveCClassEHType:
+        maybeAddPrefixed(objc::symbol_names::ehtype, tok, list.isWeak,
+                         list.isTlv);
+        break;
+      case EncodeKind::ObjectiveCInstanceVariable:
+        maybeAddPrefixed(objc::symbol_names::ivar, tok, list.isWeak,
+                         list.isTlv);
+        break;
+      }
+      return true;
+    });
+  }
+
+  if (matched.empty())
+    return;
+
+  llvm::sort(matched, [](const FastSym &a, const FastSym &b) {
+    if (a.name != b.name)
+      return a.name < b.name;
+    return std::tie(a.isWeak, a.isTlv) < std::tie(b.isWeak, b.isTlv);
+  });
+
+  StringRef prevName;
+  bool prevWeak = false;
+  bool prevTlv = false;
+  for (const FastSym &m : matched) {
+    if (m.name == prevName && m.isWeak == prevWeak && m.isTlv == prevTlv)
+      continue;
+    prevName = m.name;
+    prevWeak = m.isWeak;
+    prevTlv = m.isTlv;
+    if (exportingFile->hiddenSymbols.contains(CachedHashStringRef(m.name)))
+      continue;
+    symbols.push_back(
+        symtab->addDylib(m.name, exportingFile, m.isWeak, m.isTlv));
+  }
+}
+
+DylibFile::DylibFile(MemoryBufferRef mb, const FastTBDDoc &doc,
+                     DylibFile *umbrella, bool isBundleLoader,
+                     bool explicitlyLinked, bool onlyExistingInSymtab)
+    : InputFile(DylibKind, mb), refState(RefState::Unreferenced),
+      explicitlyLinked(explicitlyLinked), isBundleLoader(isBundleLoader) {
+  if (umbrella == nullptr)
+    umbrella = this;
+  this->umbrella = umbrella;
+
+  installName = saver().save(doc.installName);
+  compatibilityVersion = doc.compatibilityVersion;
+  currentVersion = doc.currentVersion;
+
+  if (config->printEachFile)
+    message(toString(this));
+  inputFiles.insert(this);
+
+  if (!is_contained(skipPlatformChecks, installName) &&
+      !isTargetPlatformArchCompatible(doc.targets,
+                                      config->platformInfo.target) &&
+      !skipPlatformCheckForCatalystTargets(doc.targets, explicitlyLinked)) {
+    error(toString(this) + " is incompatible with " +
+          std::string(config->platformInfo.target));
+    return;
+  }
+
+  checkAppExtensionSafety(doc.isAppExtSafe);
+
+  bool canBeImplicitlyLinked = doc.allowableClients.empty();
+  exportingFile = (canBeImplicitlyLinked && isImplicitlyLinked(installName))
+                      ? this
+                      : umbrella;
+
+  if (!canBeImplicitlyLinked)
+    for (StringRef client : doc.allowableClients)
+      allowableClients.push_back(saver().save(client));
+
+  populateFastTBDSymbols(doc, onlyExistingInSymtab);
+}
+
+static DylibFile *findDylibFast(StringRef path, DylibFile *umbrella,
+                                const FastTBDFile &currentFastTapi,
+                                bool onlyExistingInSymtab) {
+  auto findEmbedded = [&]() -> DylibFile * {
+    auto it = currentFastTapi.subDocMap.find(path);
+    if (it == currentFastTapi.subDocMap.end())
+      return nullptr;
+    const FastTBDDoc &child = currentFastTapi.docs[it->second];
+    auto *file = make<DylibFile>(currentFastTapi.mb, child, umbrella,
+                                 /*isBundleLoader=*/false,
+                                 /*explicitlyLinked=*/false,
+                                 onlyExistingInSymtab);
+    if (file->exportingFile)
+      file->parseReexports(currentFastTapi, child, onlyExistingInSymtab);
+    return file;
+  };
+
+  // When neither --print-dylib-search nor -dependency_info is active, resolve
+  // embedded TAPI sub-documents in O(1) without probing the filesystem.
+  if (!config->printDylibSearch && !depTracker->isActive()) {
+    if (DylibFile *embedded = findEmbedded())
+      return embedded;
+  }
+
+  if (DylibFile *disk =
+          findDylib(path, umbrella, nullptr, onlyExistingInSymtab))
+    return disk;
+
+  if (config->printDylibSearch || depTracker->isActive()) {
+    if (DylibFile *embedded = findEmbedded())
+      return embedded;
+  }
+
+  return nullptr;
+}
+
+void DylibFile::loadReexportFast(StringRef path, DylibFile *umbrella,
+                                 const FastTBDFile &currentFastTapi,
+                                 bool onlyExistingInSymtab) {
+  DylibFile *reexport =
+      findDylibFast(path, umbrella, currentFastTapi, onlyExistingInSymtab);
+  if (!reexport) {
+    DylibFile *reexport2 =
+        findDylibFast(path, this, currentFastTapi, onlyExistingInSymtab);
+    if (!reexport2) {
+      error(toString(this) + ": unable to locate re-export with install name " +
+            path);
+    }
+  }
+}
+
+void DylibFile::parseReexports(const FastTBDFile &fastFile,
+                               const FastTBDDoc &doc,
+                               bool onlyExistingInSymtab) {
+  for (const FastTBDReexport &reexp : doc.reexportedLibraries) {
+    bool targetCompat = isTargetPlatformArchCompatible(
+        reexp.targets, config->platformInfo.target);
+    for (StringRef lib : reexp.libraries) {
+      if (targetCompat || is_contained(skipPlatformChecks, lib))
+        loadReexportFast(lib, exportingFile, fastFile, onlyExistingInSymtab);
+    }
+  }
+}
+
+DylibFile *macho::tryLoadFastTBDv4(MemoryBufferRef mbref, DylibFile *umbrella,
+                                   bool isBundleLoader, bool explicitlyLinked,
+                                   bool onlyExistingInSymtab,
+                                   DylibFile *&cacheSlot) {
+  FastTBDFile fastFile;
+  if (!tryParseFastTBDv4(mbref, fastFile))
+    return nullptr;
+
+  cacheSlot = make<DylibFile>(mbref, fastFile.docs[0], umbrella, isBundleLoader,
+                              explicitlyLinked, onlyExistingInSymtab);
+  DylibFile *newFile = cacheSlot;
+  if (newFile->exportingFile)
+    newFile->parseReexports(fastFile, fastFile.docs[0], onlyExistingInSymtab);
+  return newFile;
+}
+
+void DylibFile::populateAllSymbols(MemoryBufferRef mbref) {
+  if (!exportingFile)
+    return;
+  file_magic magic = identify_magic(mbref.getBuffer());
+  if (magic == file_magic::tapi_file) {
+    FastTBDFile fastFile;
+    if (tryParseFastTBDv4(mbref, fastFile)) {
+      for (const FastTBDDoc &doc : fastFile.docs)
+        populateFastTBDSymbols(doc, /*onlyExistingInSymtab=*/false);
+      return;
+    }
+    Expected<std::unique_ptr<InterfaceFile>> result = TextAPIReader::get(mbref);
+    if (!result) {
+      llvm::consumeError(result.takeError());
+      return;
+    }
+    populateInterfaceSymbols(**result, /*onlyExistingInSymtab=*/false);
+    for (const auto &child : (*result)->documents())
+      populateInterfaceSymbols(*child, /*onlyExistingInSymtab=*/false);
+    return;
+  }
+  auto *hdr = reinterpret_cast<const mach_header *>(mbref.getBufferStart());
+  if (const auto *dyldInfo =
+          findCommand<dyld_info_command>(hdr, LC_DYLD_INFO_ONLY))
+    parseExportedSymbols(dyldInfo->export_off, dyldInfo->export_size,
+                         /*onlyExistingInSymtab=*/false);
+  else if (const auto *exportsTrie =
+               findCommand<linkedit_data_command>(hdr, LC_DYLD_EXPORTS_TRIE))
+    parseExportedSymbols(exportsTrie->dataoff, exportsTrie->datasize,
+                         /*onlyExistingInSymtab=*/false);
+}
+
 DylibFile::DylibFile(DylibFile *umbrella)
     : InputFile(DylibKind, MemoryBufferRef{}), refState(RefState::Unreferenced),
       explicitlyLinked(false), isBundleLoader(false) {
@@ -2234,14 +4005,16 @@ DylibFile::DylibFile(DylibFile *umbrella)
   this->umbrella = umbrella;
 }
 
-void DylibFile::parseReexports(const InterfaceFile &interface) {
+void DylibFile::parseReexports(const InterfaceFile &interface,
+                               bool onlyExistingInSymtab) {
   const InterfaceFile *topLevel =
       interface.getParent() == nullptr ? &interface : interface.getParent();
   for (const InterfaceFileRef &intfRef : interface.reexportedLibraries()) {
     InterfaceFile::const_target_range targets = intfRef.targets();
     if (is_contained(skipPlatformChecks, intfRef.getInstallName()) ||
         isTargetPlatformArchCompatible(targets, config->platformInfo.target))
-      loadReexport(intfRef.getInstallName(), exportingFile, topLevel);
+      loadReexport(intfRef.getInstallName(), exportingFile, topLevel,
+                   onlyExistingInSymtab);
   }
 }
 
@@ -2281,7 +4054,8 @@ DylibFile *DylibFile::getSyntheticDylib(StringRef installName,
 // $ld$ symbols modify the properties/behavior of the library (e.g. its install
 // name, compatibility version or hide/add symbols) for specific target
 // versions.
-bool DylibFile::handleLDSymbol(StringRef originalName) {
+bool DylibFile::handleLDSymbol(StringRef originalName,
+                               bool onlyExistingInSymtab) {
   if (!originalName.starts_with("$ld$"))
     return false;
 
@@ -2289,7 +4063,7 @@ bool DylibFile::handleLDSymbol(StringRef originalName) {
   StringRef name;
   std::tie(action, name) = originalName.drop_front(strlen("$ld$")).split('$');
   if (action == "previous")
-    handleLDPreviousSymbol(name, originalName);
+    handleLDPreviousSymbol(name, originalName, onlyExistingInSymtab);
   else if (action == "install_name")
     handleLDInstallNameSymbol(name, originalName);
   else if (action == "hide")
@@ -2297,7 +4071,8 @@ bool DylibFile::handleLDSymbol(StringRef originalName) {
   return true;
 }
 
-void DylibFile::handleLDPreviousSymbol(StringRef name, StringRef originalName) {
+void DylibFile::handleLDPreviousSymbol(StringRef name, StringRef originalName,
+                                       bool onlyExistingInSymtab) {
   // originalName: $ld$ previous $ <installname> $ <compatversion> $
   // <platformstr> $ <startversion> $ <endversion> $ <symbol-name> $
   StringRef installName;
@@ -2353,6 +4128,8 @@ void DylibFile::handleLDPreviousSymbol(StringRef name, StringRef originalName) {
   }
 
   if (!symbolName.empty()) {
+    if (!shouldInsertDylibSym(symbolName, onlyExistingInSymtab))
+      return;
     // A $ld$previous$ symbol with symbol name adds a symbol with that name to
     // a dylib with given name and version.
     auto *dylib = getSyntheticDylib(installName, newCurrentVersionForSymbol,

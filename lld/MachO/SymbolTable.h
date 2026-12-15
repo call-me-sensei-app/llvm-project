@@ -87,6 +87,10 @@ public:
   ArrayRef<Symbol *> getSymbols() const { return symVector; }
   Symbol *find(llvm::CachedHashStringRef name);
   Symbol *find(StringRef name) { return find(llvm::CachedHashStringRef(name)); }
+  void releaseLookupMaps() {
+    for (Shard &s : shards)
+      llvm::DenseMap<llvm::CachedHashStringRef, Symbol *>().swap(s.map);
+  }
 
   static size_t shardIndex(llvm::CachedHashStringRef name) {
     return name.hash() >> (32 - shardBits);

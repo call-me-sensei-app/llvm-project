@@ -431,6 +431,8 @@ public:
   uint64_t getRawSize() const override { return size; }
   bool isNeeded() const override { return size; }
   void writeTo(uint8_t *buf) const override;
+  bool supportsWriteSlice() const override { return true; }
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
 
   bool hasWeakSymbol = false;
 
@@ -473,8 +475,12 @@ public:
   StringTableSection();
   // Returns the start offset of the added string.
   uint32_t addString(StringRef);
+  void reserve(size_t numStrings);
+  void clearMap();
   uint64_t getRawSize() const override { return size; }
   void writeTo(uint8_t *buf) const override;
+  bool supportsWriteSlice() const override { return true; }
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
 
   static constexpr size_t emptyStringIndex = 1;
 
@@ -582,8 +588,11 @@ public:
   uint64_t getRawSize() const override;
   bool isNeeded() const override { return true; }
   void writeTo(uint8_t *buf) const override;
+  bool supportsWriteSlice() const override { return true; }
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
   uint32_t getBlockCount() const;
   void writeHashes(uint8_t *buf) const;
+  static void hashBlock(const uint8_t *data, size_t len, uint8_t *output);
 };
 
 class CStringSection : public SyntheticSection {
@@ -594,6 +603,8 @@ public:
   virtual void finalizeContents();
   bool isNeeded() const override { return !inputs.empty(); }
   void writeTo(uint8_t *buf) const override;
+  bool supportsWriteSlice() const override { return true; }
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
 
   std::vector<CStringInputSection *> inputs;
 
@@ -607,6 +618,7 @@ public:
   uint64_t getSize() const override { return size; }
   void finalizeContents() override;
   void writeTo(uint8_t *buf) const override;
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
   uint64_t getStringOffset(StringRef str) const;
 
 private:

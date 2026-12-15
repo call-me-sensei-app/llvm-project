@@ -67,6 +67,7 @@
 #include "Symbols.h"
 #include "SyntheticSections.h"
 #include "Target.h"
+#include "lld/Common/MmapBuffer.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -540,6 +541,93 @@ template <class ELFT> void ICF<ELFT>::run() {
       }
     }
   });
+
+  // Materialize live foldable deferred-text sections into a compact buffer for
+  // ICF hashing/comparison and keep it alive via the linker arena so output
+  // writing reads straight from memory without re-opening input files.
+  {
+    struct ObjSpan {
+      const ObjFile<ELFT> *obj;
+      SmallVector<InputSection *, 16> secs;
+      size_t bufOff = 0;
+    };
+    std::vector<ObjSpan> spans;
+    DenseMap<const ObjFile<ELFT> *, uint32_t> objToSpan;
+    const ObjFile<ELFT> *lastObj = nullptr;
+    uint32_t lastIdx = 0;
+    size_t totalBytes = 0;
+    for (InputSection *s : sections) {
+      if (s->deferredText && s->size > 0) {
+        auto *obj = cast<ObjFile<ELFT>>(s->file);
+        uint32_t idx;
+        if (obj == lastObj) {
+          idx = lastIdx;
+        } else {
+          auto [it, inserted] =
+              objToSpan.try_emplace(obj, static_cast<uint32_t>(spans.size()));
+          if (inserted) {
+            spans.emplace_back();
+            spans.back().obj = obj;
+          }
+          idx = it->second;
+          lastObj = obj;
+          lastIdx = idx;
+        }
+        spans[idx].secs.push_back(s);
+        totalBytes += s->size;
+      }
+    }
+    if (!spans.empty()) {
+      size_t off = 0;
+      for (ObjSpan &sp : spans) {
+        sp.bufOff = off;
+        for (InputSection *s : sp.secs)
+          off += s->size;
+      }
+      auto *storage = make<SmallVector<uint8_t, 0>>();
+      storage->resize_for_overwrite(totalBytes);
+      size_t maxThreads =
+          std::max<size_t>(1, parallel::strategy.compute_thread_count());
+      size_t numWorkers =
+          std::min<size_t>(spans.size(), std::min<size_t>(maxThreads, 12));
+      std::atomic<size_t> nextSpan{0};
+      auto workerFn = [&]() {
+        MmapRegion tmpBuf;
+        for (;;) {
+          size_t i = nextSpan.fetch_add(1, std::memory_order_relaxed);
+          if (i >= spans.size())
+            break;
+          const ObjSpan &sp = spans[i];
+          uint64_t minOff = UINT64_MAX, maxEnd = 0;
+          for (InputSection *s : sp.secs) {
+            uint64_t foff = s->getDeferredFileOffset();
+            minOff = std::min(minOff, foff);
+            maxEnd = std::max(maxEnd, foff + s->size);
+          }
+          size_t spanLen = static_cast<size_t>(maxEnd - minOff);
+          tmpBuf.allocate(std::max<size_t>(spanLen, 128 * 1024));
+          if (!preadFileRange(sp.obj->getName(), tmpBuf.data(), spanLen,
+                              minOff))
+            Fatal(ctx) << "failed to read deferred section from " << sp.obj;
+          uint8_t *dst = storage->data() + sp.bufOff;
+          for (InputSection *s : sp.secs) {
+            uint64_t foff = s->getDeferredFileOffset();
+            memcpy(dst, tmpBuf.data() + (foff - minOff), s->size);
+            s->content_ = dst;
+            s->deferredText = 0;
+            dst += s->size;
+          }
+        }
+      };
+      if (numWorkers <= 1) {
+        workerFn();
+      } else {
+        parallel::TaskGroup tg;
+        for (size_t w = 0; w < numWorkers; ++w)
+          tg.spawn(workerFn);
+      }
+    }
+  }
 
   // Hash sections in chunks. An edge is a relocation to a candidate, recorded
   // as the target's index. Each chunk appends its sections' edges to its own

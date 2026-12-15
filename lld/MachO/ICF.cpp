@@ -10,11 +10,13 @@
 #include "ConcatOutputSection.h"
 #include "Config.h"
 #include "EhFrame.h"
+#include "InputFiles.h"
 #include "InputSection.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
 
 #include "lld/Common/CommonLinkerContext.h"
+#include "lld/Common/MmapBuffer.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -518,6 +520,95 @@ void ICF::forEachClass(llvm::function_ref<void(size_t, size_t)> func) {
 }
 
 void ICF::run() {
+  // Materialize live foldable deferred-text subsections into a compact buffer
+  // for ICF hashing/comparison. Keep the buffer alive via the linker arena so
+  // output writing reads directly from memory without re-opening object files.
+  SmallVector<uint8_t, 0> deferredTextBuf;
+  {
+    struct ObjSpan {
+      const ObjFile *obj;
+      SmallVector<ConcatInputSection *, 8> secs;
+      size_t bufOff = 0;
+    };
+    std::vector<ObjSpan> spans;
+    DenseMap<const ObjFile *, uint32_t> objToSpan;
+    const ObjFile *lastObj = nullptr;
+    uint32_t lastIdx = 0;
+    size_t totalBytes = 0;
+    for (ConcatInputSection *isec : icfInputs) {
+      if (isec->hasDeferredText && isec->data.data() == nullptr &&
+          !isec->data.empty()) {
+        const auto *obj = cast<ObjFile>(isec->getFile());
+        uint32_t idx;
+        if (obj == lastObj) {
+          idx = lastIdx;
+        } else {
+          auto [it, inserted] =
+              objToSpan.try_emplace(obj, static_cast<uint32_t>(spans.size()));
+          if (inserted) {
+            spans.emplace_back();
+            spans.back().obj = obj;
+          }
+          idx = it->second;
+          lastObj = obj;
+          lastIdx = idx;
+        }
+        spans[idx].secs.push_back(isec);
+        totalBytes += isec->data.size();
+      }
+    }
+    if (!spans.empty()) {
+      size_t off = 0;
+      for (ObjSpan &sp : spans) {
+        sp.bufOff = off;
+        for (ConcatInputSection *s : sp.secs)
+          off += s->data.size();
+      }
+      deferredTextBuf.resize_for_overwrite(totalBytes);
+      size_t maxThreads =
+          std::max<size_t>(1, parallel::strategy.compute_thread_count());
+      size_t numWorkers =
+          std::min<size_t>(spans.size(), std::min<size_t>(maxThreads, 12));
+      std::atomic<size_t> nextSpan{0};
+      auto readWorker = [&]() {
+        MmapRegion tmpBuf;
+        while (true) {
+          size_t i = nextSpan.fetch_add(1, std::memory_order_relaxed);
+          if (i >= spans.size())
+            break;
+          const ObjSpan &sp = spans[i];
+          uint32_t minOff = UINT32_MAX, maxEnd = 0;
+          for (ConcatInputSection *s : sp.secs) {
+            minOff = std::min(minOff, s->textSubsecOff);
+            maxEnd = std::max(
+                maxEnd,
+                s->textSubsecOff + static_cast<uint32_t>(s->data.size()));
+          }
+          size_t spanLen = maxEnd - minOff;
+          tmpBuf.allocate(std::max<size_t>(spanLen, 128 * 1024));
+          if (!preadFileRange(sp.obj->getName(), tmpBuf.data(), spanLen,
+                              uint64_t(sp.obj->textFileOff) + minOff))
+            fatal("failed to read deferred section from " + toString(sp.obj));
+          uint8_t *dst = deferredTextBuf.data() + sp.bufOff;
+          for (ConcatInputSection *s : sp.secs) {
+            size_t sz = s->data.size();
+            memcpy(dst, tmpBuf.data() + (s->textSubsecOff - minOff), sz);
+            s->data = ArrayRef<uint8_t>(dst, sz);
+            dst += sz;
+          }
+        }
+      };
+      if (numWorkers <= 1) {
+        readWorker();
+      } else {
+        parallel::TaskGroup tg;
+        for (size_t w = 0; w < numWorkers; ++w)
+          tg.spawn(readWorker);
+      }
+      make<SmallVector<uint8_t, 0>>(std::move(deferredTextBuf));
+    }
+  }
+
   // Until its hash is known, a foldable section's icfEqClass[0] holds its index
   // in icfInputs with the MSB set. hashRelocs() uses this to tell a reference
   // to a foldable section, which becomes an edge to that index, from a

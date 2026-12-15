@@ -24,6 +24,7 @@
 #include "lld/Common/Arrays.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Filesystem.h"
+#include "lld/Common/MmapBuffer.h"
 #include "lld/Common/Parallel.h"
 #include "lld/Common/Strings.h"
 #include "llvm/ADT/STLExtras.h"
@@ -35,7 +36,12 @@
 #include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
+#include <atomic>
+#include <cerrno>
 #include <climits>
+#if !_WIN32
+#include <unistd.h>
+#endif
 
 #define DEBUG_TYPE "lld"
 
@@ -83,6 +89,7 @@ private:
   void writeSections();
   void writeSectionsBinary();
   void writeBuildId();
+  bool writeOutputStreaming();
 
   Ctx &ctx;
   std::unique_ptr<FileOutputBuffer> &buffer;
@@ -95,6 +102,8 @@ private:
 
   uint64_t fileSize;
   uint64_t sectionHeaderOff;
+  Symbol *cachedEntrySym = nullptr;
+  bool hasCachedEntrySym = false;
 };
 } // anonymous namespace
 
@@ -239,15 +248,24 @@ void elf::addReservedSymbols(Ctx &ctx) {
   ctx.sym.edata2 = add("_edata", -1);
 }
 
-static void demoteDefined(Defined &sym, DenseMap<SectionBase *, size_t> &map) {
-  if (map.empty())
-    for (auto [i, sec] : llvm::enumerate(sym.file->getSections()))
-      map.try_emplace(sec, i);
+static void demoteDefined(Defined &sym) {
+  uint32_t secIdx = 0;
+  if (auto *isec = dyn_cast_or_null<InputSectionBase>(sym.section))
+    secIdx = isec->bytesDropped;
+  if (secIdx == 0 && sym.file) {
+    ArrayRef<InputSectionBase *> secs = sym.file->getSections();
+    for (size_t i = 0, e = secs.size(); i != e; ++i) {
+      if (secs[i] == sym.section) {
+        secIdx = i;
+        break;
+      }
+    }
+  }
   // Change WEAK to GLOBAL so that if a scanned relocation references sym,
   // maybeReportUndefined will report an error.
   uint8_t binding = sym.isWeak() ? uint8_t(STB_GLOBAL) : sym.binding;
   Undefined(sym.file, sym.getName(), binding, sym.stOther, sym.type,
-            /*discardedSecIdx=*/map.lookup(sym.section))
+            /*discardedSecIdx=*/secIdx)
       .overwrite(sym);
   // Eliminate from the symbol table, otherwise we would leave an undefined
   // symbol if the symbol is unreferenced in the absence of GC.
@@ -266,13 +284,12 @@ static void demoteSymbolsAndComputeIsPreemptible(Ctx &ctx) {
   ArrayRef<Symbol *> syms = ctx.symtab->getSymbols();
   constexpr size_t chunkSize = 4096;
   parallelFor(0, (syms.size() + chunkSize - 1) / chunkSize, [&](size_t c) {
-    DenseMap<InputFile *, DenseMap<SectionBase *, size_t>> sectionIndexMap;
     size_t begin = c * chunkSize;
     for (Symbol *sym :
          syms.slice(begin, std::min(chunkSize, syms.size() - begin))) {
       if (auto *d = dyn_cast<Defined>(sym)) {
         if (d->section && !d->section->isLive())
-          demoteDefined(*d, sectionIndexMap[d->file]);
+          demoteDefined(*d);
       } else {
         auto *s = dyn_cast<SharedSymbol>(sym);
         if (sym->isLazy() || (s && !cast<SharedFile>(s->file)->isNeeded)) {
@@ -346,41 +363,42 @@ template <class ELFT> void Writer<ELFT>::run() {
 
   {
     llvm::TimeTraceScope timeScope("Write output file");
-    // Write the result down to a file.
-    openFile();
-    if (errCount(ctx))
-      return;
+    if (!writeOutputStreaming()) {
+      // Write the result down to a file.
+      openFile();
+      if (errCount(ctx))
+        return;
 
-    if (!ctx.arg.oFormatBinary) {
-      if (ctx.arg.zSeparate != SeparateSegmentKind::None)
-        writeTrapInstr();
-      writeHeader();
-      writeSections();
-    } else {
-      writeSectionsBinary();
-    }
+      if (!ctx.arg.oFormatBinary) {
+        if (ctx.arg.zSeparate != SeparateSegmentKind::None)
+          writeTrapInstr();
+        writeHeader();
+        writeSections();
+      } else {
+        writeSectionsBinary();
+      }
 
-    // Backfill .note.gnu.build-id section content. This is done at last
-    // because the content is usually a hash value of the entire output file.
-    writeBuildId();
-    if (errCount(ctx))
-      return;
+      // Backfill .note.gnu.build-id section content. This is done at last
+      // because the content is usually a hash value of the entire output file.
+      writeBuildId();
+      if (errCount(ctx))
+        return;
 
-    // Capture output for the embedded unoptimized dynamic debugging relocatable
-    // link.
-    // Otherwise, with -o -, write to lld::outs() (the stdoutOS argument of
-    // link()) instead of committing the buffer, which would write to the
-    // process's stdout.
-    if (ctx.inDynDbgLink)
-      ctx.dynDbgOutput = std::move(buffer);
-    else if (ctx.arg.outputFile == "-") {
-      ctx.e.outs() << StringRef(
-          reinterpret_cast<const char *>(buffer->getBufferStart()),
-          buffer->getBufferSize());
-    } else if (!ctx.e.disableOutput) {
-      if (auto e = buffer->commit())
-        Err(ctx) << "failed to write output '" << buffer->getPath()
-                 << "': " << std::move(e);
+      // Capture output for the embedded unoptimized dynamic debugging
+      // relocatable link. Otherwise, with -o -, write to lld::outs() (the
+      // stdoutOS argument of link()) instead of committing the buffer, which
+      // would write to the process's stdout.
+      if (ctx.inDynDbgLink)
+        ctx.dynDbgOutput = std::move(buffer);
+      else if (ctx.arg.outputFile == "-") {
+        ctx.e.outs() << StringRef(
+            reinterpret_cast<const char *>(buffer->getBufferStart()),
+            buffer->getBufferSize());
+      } else if (!ctx.e.disableOutput) {
+        if (auto e = buffer->commit())
+          Err(ctx) << "failed to write output '" << buffer->getPath()
+                   << "': " << std::move(e);
+      }
     }
 
     if (!ctx.arg.cmseOutputLib.empty())
@@ -458,7 +476,6 @@ static void demoteAndCopyLocalSymbols(Ctx &ctx) {
   auto symsVec =
       std::make_unique<SmallVector<Symbol *, 0>[]>(ctx.objectFiles.size());
   parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
-    DenseMap<SectionBase *, size_t> sectionIndexMap;
     for (Symbol *b : ctx.objectFiles[i]->getLocalSymbols()) {
       assert(b->isLocal() && "should have been caught in initializeSymbols()");
       auto *dr = dyn_cast<Defined>(b);
@@ -466,12 +483,19 @@ static void demoteAndCopyLocalSymbols(Ctx &ctx) {
         continue;
 
       if (dr->section && !dr->section->isLive())
-        demoteDefined(*dr, sectionIndexMap);
+        demoteDefined(*dr);
       else if (ctx.in.symTab && includeInSymtab(ctx, *b) &&
                shouldKeepInSymtab(ctx, *dr))
         symsVec[i].push_back(b);
     }
   });
+  if (ctx.in.symTab) {
+    size_t totalLocals = 0;
+    for (size_t i = 0, e = ctx.objectFiles.size(); i != e; ++i)
+      totalLocals += symsVec[i].size();
+    ctx.in.symTab->reserve(ctx.in.symTab->getSymbols().size() + totalLocals +
+                           ctx.symtab->getSymbols().size());
+  }
   for (size_t i = 0, e = ctx.objectFiles.size(); i != e; ++i) {
     // For -r, synthesize an STT_FILE named after the input file for an input
     // that contributes local symbols but no STT_FILE, so that its symbols are
@@ -1544,12 +1568,14 @@ template <class ELFT> void Writer<ELFT>::finalizeAddressDependentContent() {
   // Iterate until a fixed point is reached, skipping relocatable links since
   // the final addresses are unavailable.
   uint32_t pass = 0, assignPasses = 0;
+  bool anyThunksOrRelax = false;
   while (!ctx.arg.relocatable) {
     bool changed = ctx.target->needsThunks
                        ? tc.createThunks(pass, ctx.outputSections)
                        : ctx.target->relaxOnce(pass);
     bool spilled = ctx.script->spillSections();
     changed |= spilled;
+    anyThunksOrRelax |= changed;
     ++pass;
 
     // With Thunk Size much smaller than branch range we expect to
@@ -1624,8 +1650,39 @@ template <class ELFT> void Writer<ELFT>::finalizeAddressDependentContent() {
       // Some symbols may be dependent on section addresses. When we break the
       // loop, the symbol values are finalized because a previous
       // assignAddresses() finalized section addresses.
-      if (!changes.first && !changes.second)
+      if (!changes.first && !changes.second) {
+        if (ctx.in.ehFrame && ctx.in.ehFrame->isNeeded() &&
+            ctx.in.ehFrame->compactLeafFdes()) {
+          ctx.script->assignAddresses();
+          if (!anyThunksOrRelax && !ctx.arg.fixCortexA53Errata843419 &&
+              !ctx.arg.fixCortexA8 && !ctx.script->hasSectionsCommand) {
+            // Shrinking .eh_frame only reduces distances and preserves all
+            // intra-.text offsets. Re-check address-dependent synthetic sizes
+            // once without re-scanning all .text sections for thunks.
+            bool postChanged = false;
+            if (ctx.in.relaDyn)
+              postChanged |= ctx.in.relaDyn->updateAllocSize(ctx);
+            if (ctx.in.relrDyn)
+              postChanged |= ctx.in.relrDyn->updateAllocSize(ctx);
+            if (ctx.in.relrAuthDyn)
+              postChanged |= ctx.in.relrAuthDyn->updateAllocSize(ctx);
+            if (ctx.in.dynamic && ctx.in.dynamic->getParent()) {
+              size_t oldSize = ctx.in.dynamic->getSize();
+              finalizeSynthetic(ctx, ctx.in.dynamic.get());
+              postChanged |= (oldSize != ctx.in.dynamic->getSize());
+            }
+            postChanged |= updateRelIpltSymbols(ctx);
+            if (ctx.in.memtagGlobalDescriptors)
+              postChanged |= ctx.in.memtagGlobalDescriptors->updateAllocSize(ctx);
+            if (ctx.in.ehFrameHdr && ctx.in.ehFrameHdr->isNeeded())
+              postChanged |= ctx.in.ehFrameHdr->updateAllocSize(ctx);
+            if (!postChanged)
+              break;
+          }
+          continue;
+        }
         break;
+      }
       if (++assignPasses == 5) {
         if (changes.first)
           Err(ctx) << "address (0x" << Twine::utohexstr(changes.first->addr)
@@ -1646,6 +1703,9 @@ template <class ELFT> void Writer<ELFT>::finalizeAddressDependentContent() {
   }
   if (!ctx.arg.relocatable)
     ctx.target->finalizeRelax(pass);
+  if (ctx.in.ehFrame && !ctx.arg.ehFrameHdr)
+    for (EhInputSection *sec : ctx.in.ehFrame->sections)
+      SmallVector<Relocation, 0>().swap(sec->rels);
 
   if (ctx.arg.relocatable)
     for (OutputSection *sec : ctx.outputSections)
@@ -1923,9 +1983,27 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
       if (sym->computeBinding(ctx) != STB_LOCAL)
         sym->isExported = true;
 
+  // Temporarily record each dead input section's object section index in its
+  // unused bytesDropped field so demoteDefined avoids allocating per-file
+  // DenseMaps. Reset immediately after demoting symbols.
+  parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
+    ArrayRef<InputSectionBase *> secs = ctx.objectFiles[i]->getSections();
+    for (size_t idx = 0, e = secs.size(); idx != e; ++idx) {
+      InputSectionBase *s = secs[idx];
+      if (s && !s->isLive() && s != ctx.discardedSec)
+        s->bytesDropped = idx;
+    }
+  });
+
   demoteSymbolsAndComputeIsPreemptible(ctx);
 
   demoteAndCopyLocalSymbols(ctx);
+
+  parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
+    for (InputSectionBase *s : ctx.objectFiles[i]->getSections())
+      if (s && !s->isLive() && s != ctx.discardedSec)
+        s->bytesDropped = 0;
+  });
 
   if (ctx.arg.copyRelocs)
     addSectionSymbols();
@@ -2125,6 +2203,40 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
     checkNoCrossRefs<ELFT>(ctx);
   }
 
+  // Release compacted raw .rela.* buffers once relocation scanning and
+  // NOCROSSREFS checks are done, if no live non-alloc section still needs them.
+  if (!ctx.arg.relocatable && !ctx.arg.emitRelocs && !errCount(ctx)) {
+    bool needsNonAllocRelas = false;
+    for (OutputSection *osec : ctx.outputSections) {
+      if ((osec->flags & SHF_ALLOC) || osec->type == SHT_NOBITS)
+        continue;
+      for (SectionCommand *cmd : osec->commands) {
+        auto *isd = dyn_cast<InputSectionDescription>(cmd);
+        if (!isd)
+          continue;
+        for (InputSection *s : isd->sections) {
+          if (s->relSecIdx != 0) {
+            needsNonAllocRelas = true;
+            break;
+          }
+        }
+        if (needsNonAllocRelas)
+          break;
+      }
+      if (needsNonAllocRelas)
+        break;
+    }
+    if (!needsNonAllocRelas) {
+      for (ELFFileBase *f : ctx.objectFiles) {
+        auto *obj = cast<ObjFile<ELFT>>(f);
+        if (obj->isCompacted)
+          obj->releaseOwnedRelas();
+      }
+      if (!ctx.inDynDbgLink)
+        releaseStreamedRelaArena();
+    }
+  }
+
   {
     llvm::TimeTraceScope timeScope("Finalize synthetic sections");
 
@@ -2195,6 +2307,15 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
   // All information needed for OutputSection part of Map file is available.
   if (errCount(ctx))
     return;
+
+  // All name-based symbol lookups are finished (except entry symbol resolution
+  // when writing the ELF header). Cache entrySym and free sharded DenseMaps
+  // before symTab finalization and streaming output writing.
+  if (!ctx.script->hasSectionsCommand && !ctx.in.armCmseSGSection) {
+    cachedEntrySym = ctx.symtab->find(ctx.arg.entry);
+    hasCachedEntrySym = true;
+    ctx.symtab->releaseLookupMaps();
+  }
 
   {
     llvm::TimeTraceScope timeScope("Finalize synthetic sections");
@@ -2861,9 +2982,10 @@ template <class ELFT> void Writer<ELFT>::checkSections() {
 // 3. the value of the symbol _start, if present;
 // 4. the number represented by the entry symbol, if it is a number;
 // 5. the address 0.
-static uint64_t getEntryAddr(Ctx &ctx) {
+static uint64_t getEntryAddr(Ctx &ctx, Symbol *cachedSym = nullptr,
+                             bool hasCached = false) {
   // Case 1, 2 or 3
-  if (Symbol *b = ctx.symtab->find(ctx.arg.entry))
+  if (Symbol *b = hasCached ? cachedSym : ctx.symtab->find(ctx.arg.entry))
     return b->getVA(ctx);
 
   // Case 4
@@ -2892,7 +3014,7 @@ template <class ELFT> void Writer<ELFT>::writeHeader() {
 
   auto *eHdr = reinterpret_cast<Elf_Ehdr *>(ctx.bufferStart);
   eHdr->e_type = getELFType(ctx);
-  eHdr->e_entry = getEntryAddr(ctx);
+  eHdr->e_entry = getEntryAddr(ctx, cachedEntrySym, hasCachedEntrySym);
 
   // If -z nosectionheader is specified, omit the section header table.
   if (!ctx.in.shStrTab)
@@ -3109,6 +3231,477 @@ template <class ELFT> void Writer<ELFT>::writeBuildId() {
     llvm_unreachable("unknown BuildIdKind");
   }
   ctx.in.buildId->writeBuildId(output);
+}
+
+#if !_WIN32
+static bool pwriteFull(int fd, const uint8_t *buf, size_t len, uint64_t off) {
+  size_t written = 0;
+  while (written < len) {
+    ssize_t n = ::pwrite(fd, buf + written, len - written,
+                         static_cast<off_t>(off + written));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (n == 0)
+      return false;
+    written += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+static bool preadFull(int fd, uint8_t *buf, size_t len, uint64_t off) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = ::pread(fd, buf + done, len - done,
+                        static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (n == 0)
+      return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+#endif
+
+template <class ELFT> bool Writer<ELFT>::writeOutputStreaming() {
+#if _WIN32
+  return false;
+#else
+  if (ctx.inDynDbgLink || ctx.e.disableOutput || ctx.arg.outputFile == "-" ||
+      ctx.arg.oFormatBinary || !ctx.arg.mmapOutputFile ||
+      ctx.arg.relocatable || ctx.arg.emitRelocs ||
+      (ctx.arg.checkDynamicRelocs && ctx.arg.writeAddends))
+    return false;
+
+  constexpr uint64_t kChunkSize = 256 * 1024;
+  if (fileSize < 64 * 1024)
+    return false;
+
+  uint64_t maxSize = ctx.arg.is64 ? INT64_MAX : UINT32_MAX;
+  if (fileSize != size_t(fileSize) || maxSize < fileSize)
+    return false;
+
+  sys::fs::file_status st;
+  sys::fs::status(ctx.arg.outputFile, st);
+  if (st.type() != sys::fs::file_type::regular_file &&
+      st.type() != sys::fs::file_type::file_not_found)
+    return false;
+
+  unlinkAsync(ctx.arg.outputFile);
+  unsigned mode = sys::fs::all_read | sys::fs::all_write | sys::fs::all_exe;
+  Expected<sys::fs::TempFile> tempOrErr =
+      sys::fs::TempFile::create(ctx.arg.outputFile + ".tmp%%%%%%%", mode);
+  if (!tempOrErr) {
+    ErrAlways(ctx) << "failed to open " << ctx.arg.outputFile << ": "
+                   << tempOrErr.takeError();
+    return true;
+  }
+  sys::fs::TempFile temp = std::move(*tempOrErr);
+  if (::ftruncate(temp.FD, static_cast<off_t>(fileSize)) != 0) {
+    std::error_code ec(errno, std::generic_category());
+    consumeError(temp.discard());
+    ErrAlways(ctx) << "failed to resize " << ctx.arg.outputFile << ": "
+                   << ec.message();
+    return true;
+  }
+
+  std::atomic<bool> ioFailed{false};
+  auto reportIoErr = [&]() { ioFailed.store(true, std::memory_order_relaxed); };
+
+  // Write trap fills for executable segments if -z separate-* is enabled.
+  if (ctx.arg.zSeparate != SeparateSegmentKind::None) {
+    std::vector<uint8_t> trapBuf(16 * 1024);
+    fillTrap(ctx.target->trapInstr, trapBuf.data(),
+             trapBuf.data() + trapBuf.size());
+    auto pwriteTrapRange = [&](uint64_t start, uint64_t end) {
+      if (end <= start)
+        return;
+      uint64_t len = (end - start) & ~uint64_t(3);
+      uint64_t pos = 0;
+      while (pos < len) {
+        size_t chunk = std::min<uint64_t>(trapBuf.size(), len - pos);
+        if (!pwriteFull(temp.FD, trapBuf.data(), chunk, start + pos)) {
+          reportIoErr();
+          return;
+        }
+        pos += chunk;
+      }
+    };
+
+    OutputSection *prev = nullptr;
+    for (OutputSection *sec : ctx.outputSections) {
+      PhdrEntry *p = sec->ptLoad;
+      if (!p || !(p->p_flags & PF_X))
+        continue;
+      if (prev && prev->ptLoad == p)
+        pwriteTrapRange(alignDown(prev->offset + prev->size, 4), sec->offset);
+      prev = sec;
+    }
+    for (std::unique_ptr<PhdrEntry> &p : ctx.phdrs)
+      if (p->p_type == PT_LOAD && (p->p_flags & PF_X))
+        pwriteTrapRange(alignDown(p->firstSec->offset + p->p_filesz, 4),
+                        alignToPowerOf2(p->firstSec->offset + p->p_filesz,
+                                        ctx.arg.maxPageSize));
+    PhdrEntry *last = nullptr;
+    for (std::unique_ptr<PhdrEntry> &p : ctx.phdrs)
+      if (p->p_type == PT_LOAD)
+        last = p.get();
+    if (last && (last->p_flags & PF_X)) {
+      last->p_filesz = alignToPowerOf2(last->p_filesz, ctx.arg.maxPageSize);
+      last->p_memsz = std::max(last->p_memsz, last->p_filesz);
+    }
+  }
+
+  // Write ELF header, program headers, and section headers.
+  {
+    std::vector<uint8_t> hdrBuf(
+        sizeof(Elf_Ehdr) + ctx.out.programHeaders->size, 0);
+    writeEhdr<ELFT>(ctx, hdrBuf.data());
+    writePhdrs<ELFT>(ctx, hdrBuf.data() + sizeof(Elf_Ehdr));
+    auto *eHdr = reinterpret_cast<Elf_Ehdr *>(hdrBuf.data());
+    eHdr->e_type = getELFType(ctx);
+    eHdr->e_entry = getEntryAddr(ctx);
+
+    if (ctx.in.shStrTab) {
+      eHdr->e_shoff = sectionHeaderOff;
+      std::vector<uint8_t> shdrBuf(
+          (ctx.outputSections.size() + 1) * sizeof(Elf_Shdr), 0);
+      auto *sHdrs = reinterpret_cast<Elf_Shdr *>(shdrBuf.data());
+      size_t num = ctx.outputSections.size() + 1;
+      if (num >= SHN_LORESERVE)
+        sHdrs->sh_size = num;
+      else
+        eHdr->e_shnum = num;
+
+      uint32_t strTabIndex = ctx.in.shStrTab->getParent()->sectionIndex;
+      if (strTabIndex >= SHN_LORESERVE) {
+        sHdrs->sh_link = strTabIndex;
+        eHdr->e_shstrndx = SHN_XINDEX;
+      } else {
+        eHdr->e_shstrndx = strTabIndex;
+      }
+
+      for (OutputSection *sec : ctx.outputSections)
+        sec->writeHeaderTo<ELFT>(++sHdrs);
+
+      if (!pwriteFull(temp.FD, shdrBuf.data(), shdrBuf.size(),
+                      sectionHeaderOff))
+        reportIoErr();
+    }
+    if (!pwriteFull(temp.FD, hdrBuf.data(), hdrBuf.size(), 0))
+      reportIoErr();
+  }
+
+  // Partition all non-NOBITS output sections into bounded-size write jobs.
+  struct WriteJob {
+    enum Kind : uint8_t { WholeSection, SectionRange, SymTabRange, StrTab };
+    Kind kind;
+    OutputSection *osec;
+    size_t secStorageIdx;
+    size_t begin;
+    size_t end;
+    uint64_t runStart;
+    uint64_t runEnd;
+  };
+
+  std::vector<SmallVector<InputSection *, 0>> secStorages(
+      ctx.outputSections.size());
+  std::vector<ArrayRef<InputSection *>> secInputs(ctx.outputSections.size());
+  std::vector<WriteJob> jobs;
+  jobs.reserve(ctx.outputSections.size() + fileSize / kChunkSize + 8);
+
+  {
+    llvm::TimeTraceScope timeScope("Write sections");
+    for (size_t idx = 0; idx < ctx.outputSections.size(); ++idx) {
+      OutputSection *sec = ctx.outputSections[idx];
+      if (sec->type == SHT_NOBITS || sec->size == 0)
+        continue;
+
+      bool hasByteCmd = llvm::any_of(sec->commands, [](SectionCommand *cmd) {
+        return isa<ByteCommand>(cmd);
+      });
+      bool isSpecial = hasByteCmd || sec->compressed.shards ||
+                       (sec->type == SHT_CREL && !(sec->flags & SHF_ALLOC));
+
+      if (!isSpecial) {
+        ArrayRef<InputSection *> sections =
+            getInputSections(*sec, secStorages[idx]);
+        secInputs[idx] = sections;
+
+        if (sec->size > kChunkSize) {
+          if (sections.size() == 1 && sections[0]->outSecOff == 0 &&
+              sections[0]->getSize() == sec->size) {
+            InputSection *only = sections[0];
+            if (only == ctx.in.strTab.get() || only == ctx.in.dynStrTab.get() ||
+                only == ctx.in.shStrTab.get()) {
+              jobs.push_back(
+                  {WriteJob::StrTab, sec, idx, 0, 0, 0, sec->size});
+              continue;
+            }
+            if ((only == ctx.in.symTab.get() ||
+                 only == ctx.in.dynSymTab.get()) &&
+                ctx.arg.emachine != EM_MIPS) {
+              auto *symTab = static_cast<SymbolTableBaseSection *>(only);
+              size_t totalSyms = symTab->getNumSymbols();
+              size_t symsPerChunk =
+                  std::max<size_t>(1, kChunkSize / sizeof(Elf_Sym));
+              for (size_t b = 0; b < totalSyms; b += symsPerChunk) {
+                size_t e = std::min(totalSyms, b + symsPerChunk);
+                jobs.push_back({WriteJob::SymTabRange, sec, idx, b, e,
+                                b * sizeof(Elf_Sym), e * sizeof(Elf_Sym)});
+              }
+              continue;
+            }
+          } else if (sections.size() > 1 && ctx.arg.checkSections) {
+            bool monotonic = true;
+            uint64_t prevEnd = 0;
+            for (InputSection *isec : sections) {
+              if (isec->outSecOff < prevEnd ||
+                  isec->outSecOff + isec->getSize() > sec->size) {
+                monotonic = false;
+                break;
+              }
+              prevEnd = isec->outSecOff + isec->getSize();
+            }
+            if (monotonic) {
+              size_t n = sections.size();
+              size_t b = 0;
+              while (b < n) {
+                uint64_t runStart = (b == 0) ? 0 : sections[b]->outSecOff;
+                size_t e = b + 1;
+                while (e < n) {
+                  uint64_t nextEnd =
+                      (e + 1 == n) ? sec->size : sections[e + 1]->outSecOff;
+                  if (nextEnd - runStart > kChunkSize)
+                    break;
+                  ++e;
+                }
+                uint64_t runEnd = (e == n) ? sec->size : sections[e]->outSecOff;
+                jobs.push_back(
+                    {WriteJob::SectionRange, sec, idx, b, e, runStart, runEnd});
+                b = e;
+              }
+              continue;
+            }
+          }
+        }
+
+        jobs.push_back({WriteJob::SectionRange, sec, idx, 0, sections.size(),
+                        0, sec->size});
+        continue;
+      }
+
+      jobs.push_back(
+          {WriteJob::WholeSection, sec, idx, 0, 0, 0, sec->size});
+    }
+
+    size_t maxThreads =
+        std::max<size_t>(1, parallel::strategy.compute_thread_count());
+    size_t numWorkers =
+        std::min<size_t>(jobs.size(), std::min<size_t>(maxThreads, 12));
+    std::atomic<size_t> nextJob{0};
+    MmapRegion chunkArena(numWorkers * kChunkSize);
+
+    auto workerFn = [&](size_t workerId) {
+      uint8_t *chunkBuf = chunkArena.data() + workerId * kChunkSize;
+      StreamedTextCache textCache;
+      while (!ioFailed.load(std::memory_order_relaxed)) {
+        size_t jIdx = nextJob.fetch_add(1, std::memory_order_relaxed);
+        if (jIdx >= jobs.size())
+          break;
+        const WriteJob &job = jobs[jIdx];
+        OutputSection *sec = job.osec;
+
+        if (job.kind == WriteJob::StrTab) {
+          auto *strTab = static_cast<StringTableSection *>(
+              secInputs[job.secStorageIdx][0]);
+          size_t pos = 0;
+          uint64_t fileOff = sec->offset;
+          auto flush = [&]() {
+            if (pos == 0)
+              return;
+            if (!pwriteFull(temp.FD, chunkBuf, pos, fileOff))
+              reportIoErr();
+            fileOff += pos;
+            pos = 0;
+          };
+          for (StringRef s : strTab->getStrings()) {
+            size_t need = s.size() + 1;
+            if (need > kChunkSize) {
+              flush();
+              MmapRegion bigBuf(need);
+              memcpy(bigBuf.data(), s.data(), s.size());
+              bigBuf.data()[s.size()] = '\0';
+              if (!pwriteFull(temp.FD, bigBuf.data(), need, fileOff))
+                reportIoErr();
+              fileOff += need;
+              continue;
+            }
+            if (pos + need > kChunkSize)
+              flush();
+            memcpy(chunkBuf + pos, s.data(), s.size());
+            chunkBuf[pos + s.size()] = '\0';
+            pos += need;
+          }
+          flush();
+          continue;
+        }
+
+        if (job.kind == WriteJob::SymTabRange) {
+          auto *symTab = static_cast<SymbolTableBaseSection *>(
+              secInputs[job.secStorageIdx][0]);
+          size_t len = static_cast<size_t>(job.runEnd - job.runStart);
+          MmapRegion bigBuf;
+          uint8_t *dst = chunkBuf;
+          if (len > kChunkSize) {
+            bigBuf.allocate(len);
+            dst = bigBuf.data();
+          }
+          bool ok = symTab->writeEntryRange(dst, job.begin, job.end);
+          assert(ok);
+          (void)ok;
+          if (!pwriteFull(temp.FD, dst, len, sec->offset + job.runStart))
+            reportIoErr();
+          continue;
+        }
+
+        if (job.kind == WriteJob::SectionRange) {
+          size_t len = static_cast<size_t>(job.runEnd - job.runStart);
+          MmapRegion bigBuf;
+          uint8_t *dst = chunkBuf;
+          if (len > kChunkSize) {
+            bigBuf.allocate(len);
+            dst = bigBuf.data();
+          }
+          memset(dst, 0, len);
+          {
+            ScopedOutputBuffer scope(dst, sec->offset + job.runStart, len);
+            writeOutputSectionRange<ELFT>(ctx, *sec, dst, job.runStart,
+                                          job.runEnd,
+                                          secInputs[job.secStorageIdx],
+                                          job.begin, job.end, &textCache);
+          }
+          if (!pwriteFull(temp.FD, dst, len, sec->offset + job.runStart))
+            reportIoErr();
+          continue;
+        }
+
+        // WholeSection
+        size_t len = static_cast<size_t>(sec->size);
+        MmapRegion bigBuf;
+        uint8_t *dst = chunkBuf;
+        if (len > kChunkSize) {
+          bigBuf.allocate(len);
+          dst = bigBuf.data();
+        }
+        memset(dst, 0, len);
+        {
+          ScopedOutputBuffer scope(dst, sec->offset, len);
+          parallel::TaskGroup tg;
+          sec->writeTo<ELFT>(ctx, dst, tg);
+        }
+        if (!pwriteFull(temp.FD, dst, len, sec->offset))
+          reportIoErr();
+      }
+    };
+
+    if (numWorkers <= 1) {
+      workerFn(0);
+    } else {
+      parallel::TaskGroup tg;
+      for (size_t w = 0; w < numWorkers; ++w)
+        tg.spawn([&, w]() { workerFn(w); });
+    }
+  }
+
+  // Backfill .note.gnu.build-id if requested.
+  if (!ioFailed.load(std::memory_order_relaxed) && ctx.in.buildId &&
+      ctx.in.buildId->getParent()) {
+    size_t hashSize = ctx.in.buildId->hashSize;
+    uint64_t hashFileOff =
+        ctx.in.buildId->getParent()->offset + ctx.in.buildId->outSecOff + 16;
+    std::vector<uint8_t> buildId(hashSize);
+    if (ctx.arg.buildId == BuildIdKind::Hexstring) {
+      memcpy(buildId.data(), ctx.arg.buildIdVector.data(), hashSize);
+    } else if (ctx.arg.buildId == BuildIdKind::Uuid) {
+      if (auto ec = llvm::getRandomBytes(buildId.data(), hashSize))
+        ErrAlways(ctx) << "entropy source failure: " << ec.message();
+    } else {
+      constexpr size_t kHashChunk = 1024 * 1024;
+      size_t numChunks = (fileSize + kHashChunk - 1) / kHashChunk;
+      std::vector<uint8_t> chunkHashes(numChunks * hashSize);
+      auto hashBufFn = [&](uint8_t *dest, ArrayRef<uint8_t> arr) {
+        switch (ctx.arg.buildId) {
+        case BuildIdKind::Fast:
+          write64le(dest, xxh3_64bits(arr));
+          break;
+        case BuildIdKind::Md5:
+          memcpy(dest, BLAKE3::hash<16>(arr).data(), hashSize);
+          break;
+        case BuildIdKind::Sha1:
+          memcpy(dest, BLAKE3::hash<20>(arr).data(), hashSize);
+          break;
+        default:
+          llvm_unreachable("unknown BuildIdKind");
+        }
+      };
+      size_t maxThreads =
+          std::max<size_t>(1, parallel::strategy.compute_thread_count());
+      size_t hashWorkers =
+          std::min<size_t>(numChunks, std::min<size_t>(maxThreads, 4));
+      std::atomic<size_t> nextChunk{0};
+      auto hashWorker = [&]() {
+        std::vector<uint8_t> readBuf(kHashChunk);
+        while (!ioFailed.load(std::memory_order_relaxed)) {
+          size_t c = nextChunk.fetch_add(1, std::memory_order_relaxed);
+          if (c >= numChunks)
+            break;
+          uint64_t cOff = static_cast<uint64_t>(c) * kHashChunk;
+          size_t cLen =
+              static_cast<size_t>(std::min<uint64_t>(kHashChunk, fileSize - cOff));
+          if (!preadFull(temp.FD, readBuf.data(), cLen, cOff)) {
+            reportIoErr();
+            break;
+          }
+          hashBufFn(chunkHashes.data() + c * hashSize,
+                    ArrayRef<uint8_t>(readBuf.data(), cLen));
+        }
+      };
+      if (hashWorkers <= 1) {
+        hashWorker();
+      } else {
+        parallel::TaskGroup tg;
+        for (size_t w = 0; w < hashWorkers; ++w)
+          tg.spawn(hashWorker);
+      }
+      if (!ioFailed.load(std::memory_order_relaxed))
+        hashBufFn(buildId.data(), chunkHashes);
+    }
+    if (!ioFailed.load(std::memory_order_relaxed) && !errCount(ctx))
+      if (!pwriteFull(temp.FD, buildId.data(), hashSize, hashFileOff))
+        reportIoErr();
+  }
+
+  if (ioFailed.load(std::memory_order_relaxed)) {
+    consumeError(temp.discard());
+    Err(ctx) << "failed to write output '" << ctx.arg.outputFile << "'";
+    return true;
+  }
+  if (errCount(ctx)) {
+    consumeError(temp.discard());
+    return true;
+  }
+  if (auto e = temp.keep(ctx.arg.outputFile))
+    Err(ctx) << "failed to write output '" << ctx.arg.outputFile
+             << "': " << std::move(e);
+  return true;
+#endif
 }
 
 template void elf::writeResult<ELF32LE>(Ctx &);

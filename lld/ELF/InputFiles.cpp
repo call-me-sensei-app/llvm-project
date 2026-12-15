@@ -17,6 +17,7 @@
 #include "SyntheticSections.h"
 #include "Target.h"
 #include "lld/Common/DWARF.h"
+#include "lld/Common/MmapBuffer.h"
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/LTO/LTO.h"
@@ -30,8 +31,15 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
+#include <atomic>
+#include <chrono>
 #include <optional>
 #include <thread>
+#if !_WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::ELF;
@@ -341,10 +349,387 @@ extern template void ObjFile<ELF32BE>::importCmseSymbols();
 extern template void ObjFile<ELF64LE>::importCmseSymbols();
 extern template void ObjFile<ELF64BE>::importCmseSymbols();
 
+bool elf::preadFileRange(StringRef path, uint8_t *dst, size_t len,
+                         uint64_t off) {
+#if _WIN32
+  (void)path;
+  (void)dst;
+  (void)len;
+  (void)off;
+  return false;
+#else
+  if (len == 0)
+    return true;
+  SmallString<256> pathBuf(path);
+  int fd = ::open(pathBuf.c_str(), O_RDONLY);
+  if (fd < 0)
+    return false;
+  size_t done = 0;
+  bool ok = true;
+  while (done < len) {
+    ssize_t n = ::pread(fd, dst + done, len - done,
+                        static_cast<off_t>(off + done));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ok = false;
+      break;
+    }
+    if (n == 0) {
+      ok = false;
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return ok;
+#endif
+}
+
+std::unique_ptr<ELFFileBase> elf::createStreamedObjFile(Ctx &ctx,
+                                                        StringRef path,
+                                                        uint64_t fileSize,
+                                                        uint8_t osabi,
+                                                        uint8_t abiVersion) {
+  auto f = std::make_unique<ObjFile<ELF64LE>>(
+      ctx, ELF64LEKind, MemoryBufferRef("", path), "");
+  f->emachine = EM_AARCH64;
+  f->osabi = osabi;
+  f->abiVersion = abiVersion;
+  f->isStreamed = true;
+  f->streamedFileSize = fileSize;
+  return f;
+}
+
+namespace {
+MmapBumpArena &streamedEhRelaArena() {
+  static MmapBumpArena arena(1024 * 1024);
+  return arena;
+}
+MmapBumpArena &streamedRelaArena() {
+  static MmapBumpArena arena(2 * 1024 * 1024);
+  return arena;
+}
+MmapBumpArena &streamedPostParseArena() {
+  static MmapBumpArena arena(1024 * 1024);
+  return arena;
+}
+} // namespace
+
+void elf::releaseStreamedEhRelaArena() { streamedEhRelaArena().reset(); }
+void elf::releaseStreamedRelaArena() { streamedRelaArena().reset(); }
+void elf::releaseStreamedPostParseArena() { streamedPostParseArena().reset(); }
+
+template <class ELFT>
+static bool prepareStreamedObjForBatch(Ctx &ctx, ObjFile<ELFT> *obj,
+                                       ArrayRef<uint8_t> rawBuf,
+                                       std::unique_ptr<MemoryBuffer> &fallback) {
+  using Elf_Shdr = typename ELFT::Shdr;
+
+  auto makeFallback = [&]() {
+    fallback = MemoryBuffer::getMemBufferCopy(
+        StringRef(reinterpret_cast<const char *>(rawBuf.data()), rawBuf.size()),
+        obj->getName());
+    obj->mb = fallback->getMemBufferRef();
+    obj->isStreamed = false;
+    obj->ownedStrtab.reset();
+    obj->ownedShstrtab = StringRef();
+    obj->init();
+    return false;
+  };
+
+  obj->mb = MemoryBufferRef(
+      StringRef(reinterpret_cast<const char *>(rawBuf.data()), rawBuf.size()),
+      obj->getName());
+  obj->init();
+
+  const object::ELFFile<ELFT> elfObj = obj->getObj();
+  ArrayRef<Elf_Shdr> shdrs = obj->template getELFShdrs<ELFT>();
+  Expected<StringRef> shstrOrErr = elfObj.getSectionStringTable(shdrs);
+  if (!shstrOrErr) {
+    consumeError(shstrOrErr.takeError());
+    return makeFallback();
+  }
+  StringRef rawShstrtab = *shstrOrErr;
+  StringRef rawStrtab = obj->getStringTable();
+  if ((!rawShstrtab.empty() && rawShstrtab.back() != '\0') ||
+      (!rawStrtab.empty() && rawStrtab.back() != '\0'))
+    return makeFallback();
+
+  // Fast validation: avoid per-section getSectionName() strlen scans on
+  // SHF_ALLOC sections (debug sections are never SHF_ALLOC).
+  const size_t shstrLen = rawShstrtab.size();
+  const char *shstrData = rawShstrtab.data();
+  for (const Elf_Shdr &sh : shdrs) {
+    uint32_t t = sh.sh_type;
+    if (t == SHT_CREL || t == SHT_REL || t == SHT_SYMTAB_SHNDX ||
+        t == SHT_LLVM_DYNDBG_ELF || t == SHT_LLVM_CALL_GRAPH_PROFILE)
+      return makeFallback();
+    if (sh.sh_flags & SHF_COMPRESSED)
+      return makeFallback();
+    if (t != SHT_NOBITS && t != SHT_NULL &&
+        uint64_t(sh.sh_offset) + sh.sh_size > rawBuf.size())
+      return makeFallback();
+    if (sh.sh_name >= shstrLen)
+      return makeFallback();
+    if (t == SHT_PROGBITS && !(sh.sh_flags & SHF_ALLOC)) {
+      StringRef nm(shstrData + sh.sh_name);
+      if (nm.starts_with(".debug") || nm.starts_with(".zdebug"))
+        return makeFallback();
+    }
+  }
+
+  // Copy .strtab (and .shstrtab if not shared with .strtab) into ownedStrtab
+  // before internSymbols() / parse() so all Symbol and Section names point into
+  // ownedStrtab with zero rebasing.
+  bool sharedStrtab = (rawShstrtab.data() == rawStrtab.data() &&
+                       rawShstrtab.size() == rawStrtab.size());
+  size_t strSize = rawStrtab.size();
+  size_t shstrSize = sharedStrtab ? 0 : rawShstrtab.size();
+  size_t totalStr = strSize + shstrSize;
+  if (totalStr > 0) {
+    obj->ownedStrtab = std::make_unique<char[]>(totalStr);
+    if (strSize)
+      memcpy(obj->ownedStrtab.get(), rawStrtab.data(), strSize);
+    if (shstrSize)
+      memcpy(obj->ownedStrtab.get() + strSize, rawShstrtab.data(), shstrSize);
+    obj->ownedShstrtab =
+        sharedStrtab
+            ? StringRef(obj->ownedStrtab.get(), strSize)
+            : StringRef(obj->ownedStrtab.get() + strSize, shstrSize);
+    // Point stringTable at ownedStrtab (friend/subclass update via helper).
+    obj->setOwnedStringTable(StringRef(obj->ownedStrtab.get(), strSize));
+  }
+  return true;
+}
+
 template <class ELFT>
 static void
 doParseFiles(Ctx &ctx,
              const SmallVector<std::unique_ptr<InputFile>, 0> &files) {
+  // Handle contiguous runs of standalone streamed ELF64LE AArch64 object files
+  // in bounded 24-file batches without keeping all .o files mmapped.
+  if constexpr (std::is_same_v<ELFT, ELF64LE>) {
+    auto isEligibleStreamed = [](const InputFile *f) -> bool {
+      if (f->kind() != InputFile::ObjKind || f->ekind != ELF64LEKind ||
+          f->lazy || f->justSymbols)
+        return false;
+      return cast<ObjFile<ELF64LE>>(f)->isStreamed;
+    };
+    bool anyStreamed = llvm::any_of(files, [&](const auto &f) {
+      return isEligibleStreamed(f.get());
+    });
+    if (anyStreamed) {
+      for (size_t i = 0; i < files.size();) {
+        if (!isEligibleStreamed(files[i].get())) {
+          llvm::TimeTraceScope timeScope("Parse input files",
+                                         files[i]->getName());
+          doParseFile<ELFT>(ctx, files[i].get());
+          ++i;
+          continue;
+        }
+        SmallVector<ObjFile<ELF64LE> *, 0> runObjs;
+        while (i < files.size() && isEligibleStreamed(files[i].get())) {
+          runObjs.push_back(cast<ObjFile<ELF64LE>>(files[i].get()));
+          ++i;
+        }
+        const size_t total = runObjs.size();
+
+        if (total <= 1 || ctx.arg.threadCount <= 1) {
+          MappedFileView view;
+          for (ObjFile<ELF64LE> *obj : runObjs) {
+            size_t fsz = static_cast<size_t>(obj->streamedFileSize);
+            SmallString<256> pathBuf(obj->getName());
+            bool ok = false;
+#if !_WIN32
+            ok = view.mapFd(::open(pathBuf.c_str(), O_RDONLY), fsz);
+#endif
+            if (!ok) {
+              ErrAlways(ctx) << "cannot open " << obj->getName();
+              continue;
+            }
+            std::unique_ptr<MemoryBuffer> fallbackMb;
+            bool elig = prepareStreamedObjForBatch<ELF64LE>(
+                ctx, obj, ArrayRef<uint8_t>(view.data(), fsz), fallbackMb);
+            obj->internSymbols();
+            if (fallbackMb)
+              ctx.memoryBuffers.push_back(std::move(fallbackMb));
+            if (isCompatible(ctx, obj)) {
+              if (ctx.arg.trace)
+                Msg(ctx) << obj;
+              ctx.objectFiles.push_back(obj);
+              obj->parse();
+              if (elig && obj->isStreamed) {
+                obj->initSectionsAndLocalSyms();
+                obj->sectionsInitialized = true;
+                obj->compactStreamedObject(ArrayRef<uint8_t>(view.data(), fsz));
+              }
+            }
+            view.reset();
+          }
+          continue;
+        }
+
+        // Zero-barrier 3-stage pipeline with bounded active mmap window W:
+        //   Stage 1 (workers): read-only mmap + prepare + internSymbols
+        //   Stage 2 (main thread, exact CLI order): COMDAT + parse()
+        //   Stage 3 (workers): initSectionsAndLocalSyms + compact + munmap
+        // slotOwner[idx % W] == idx guarantees exclusive slot ownership without
+        // ABA or wrap-around races.
+        constexpr size_t kWindow = 48;
+        const size_t W = std::min(kWindow, total);
+        std::vector<MappedFileView> views(W);
+        std::vector<uint8_t> readOk(W, 0);
+        std::vector<uint8_t> eligible(W, 0);
+        std::vector<std::unique_ptr<MemoryBuffer>> fallbackMbs(W);
+        auto slotOwner = std::make_unique<std::atomic<size_t>[]>(W);
+        for (size_t s = 0; s < W; ++s)
+          slotOwner[s].store(s, std::memory_order_relaxed);
+        auto fileReady = std::make_unique<std::atomic<uint8_t>[]>(total);
+        for (size_t k = 0; k < total; ++k)
+          fileReady[k].store(0, std::memory_order_relaxed);
+
+        std::atomic<size_t> nextStage1{0};
+        std::atomic<size_t> nextStage3{0};
+        std::atomic<size_t> stage2Done{0};
+
+        auto tryDoWork = [&]() -> bool {
+          // Priority 1: drain Stage 3 to immediately unmap completed files and
+          // free window slots.
+          size_t s3 = nextStage3.load(std::memory_order_relaxed);
+          while (s3 < stage2Done.load(std::memory_order_acquire)) {
+            if (nextStage3.compare_exchange_weak(s3, s3 + 1,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+              size_t slot = s3 % W;
+              if (readOk[slot] && eligible[slot]) {
+                ObjFile<ELF64LE> *obj = runObjs[s3];
+                if (obj->isStreamed) {
+                  obj->initSectionsAndLocalSyms();
+                  obj->sectionsInitialized = true;
+                  obj->compactStreamedObject(ArrayRef<uint8_t>(
+                      views[slot].data(),
+                      static_cast<size_t>(obj->streamedFileSize)));
+                }
+              }
+              views[slot].reset();
+              slotOwner[slot].store(s3 + W, std::memory_order_release);
+              return true;
+            }
+          }
+
+          // Priority 2: run Stage 1 on the next file whose window slot is free.
+          size_t s1 = nextStage1.load(std::memory_order_relaxed);
+          while (s1 < total &&
+                 slotOwner[s1 % W].load(std::memory_order_acquire) == s1) {
+            if (nextStage1.compare_exchange_weak(s1, s1 + 1,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+              size_t slot = s1 % W;
+              ObjFile<ELF64LE> *obj = runObjs[s1];
+              fallbackMbs[slot].reset();
+              size_t fsz = static_cast<size_t>(obj->streamedFileSize);
+              SmallString<256> pathBuf(obj->getName());
+#if !_WIN32
+              readOk[slot] =
+                  views[slot].mapFd(::open(pathBuf.c_str(), O_RDONLY), fsz) ? 1
+                                                                            : 0;
+#else
+              readOk[slot] = 0;
+#endif
+              eligible[slot] = 0;
+              if (readOk[slot]) {
+                eligible[slot] =
+                    prepareStreamedObjForBatch<ELF64LE>(
+                        ctx, obj, ArrayRef<uint8_t>(views[slot].data(), fsz),
+                        fallbackMbs[slot])
+                        ? 1
+                        : 0;
+                obj->internSymbols();
+              }
+              fileReady[s1].store(1, std::memory_order_release);
+              return true;
+            }
+          }
+          return false;
+        };
+
+        auto cpuPause = []() {
+#if defined(__aarch64__)
+          __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+          __builtin_ia32_pause();
+#endif
+        };
+
+        ctx.symtab->concurrent = true;
+        {
+          size_t numWorkers = std::min<size_t>(
+              total - 1, std::min<size_t>(ctx.arg.threadCount - 1, 11));
+          parallel::TaskGroup tg;
+          for (size_t w = 0; w < numWorkers; ++w) {
+            tg.spawn([&]() {
+              unsigned idle = 0;
+              while (nextStage3.load(std::memory_order_relaxed) < total) {
+                if (tryDoWork()) {
+                  idle = 0;
+                } else if (idle < 32) {
+                  cpuPause();
+                  ++idle;
+                } else if (idle < 48) {
+                  std::this_thread::yield();
+                  ++idle;
+                } else {
+                  std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+              }
+            });
+          }
+
+          for (size_t cur = 0; cur < total; ++cur) {
+            unsigned idle = 0;
+            while (fileReady[cur].load(std::memory_order_acquire) == 0) {
+              if (tryDoWork()) {
+                idle = 0;
+              } else if (idle < 32) {
+                cpuPause();
+                ++idle;
+              } else {
+                std::this_thread::yield();
+              }
+            }
+            size_t slot = cur % W;
+            ObjFile<ELF64LE> *obj = runObjs[cur];
+            if (!readOk[slot]) {
+              ErrAlways(ctx) << "cannot open " << obj->getName();
+            } else {
+              if (fallbackMbs[slot])
+                ctx.memoryBuffers.push_back(std::move(fallbackMbs[slot]));
+              if (isCompatible(ctx, obj)) {
+                if (ctx.arg.trace)
+                  Msg(ctx) << obj;
+                ctx.objectFiles.push_back(obj);
+                obj->parse();
+              } else {
+                eligible[slot] = 0;
+              }
+            }
+            stage2Done.store(cur + 1, std::memory_order_release);
+          }
+
+          while (nextStage3.load(std::memory_order_relaxed) < total) {
+            if (!tryDoWork())
+              break;
+          }
+        }
+        ctx.symtab->concurrent = false;
+      }
+      if (ctx.driver.armCmseImpLib)
+        cast<ObjFile<ELFT>>(*ctx.driver.armCmseImpLib).importCmseSymbols();
+      return;
+    }
+  }
+
   // Use worker threads to intern global symbol names while the doParseFile loop
   // below parses files. The workers use a copy of files as doParseFile may add
   // additional files. If there is a Fatal error in doParseFile then control
@@ -637,7 +1022,9 @@ template <class ELFT> void ObjFile<ELFT>::parse(bool ignoreComdats) {
   // Handle dependent libraries and selection of section groups as these are not
   // done in parallel.
   ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
-  StringRef shstrtab = CHECK2(obj.getSectionStringTable(objSections), this);
+  StringRef shstrtab = !ownedShstrtab.empty()
+                           ? ownedShstrtab
+                           : CHECK2(obj.getSectionStringTable(objSections), this);
   uint64_t size = objSections.size();
   sections.resize(size);
   for (size_t i = 0; i != size; ++i) {
@@ -832,7 +1219,9 @@ static bool isKnownSpecificSectionType(uint32_t t, uint32_t flags) {
 template <class ELFT>
 void ObjFile<ELFT>::initializeSections(const llvm::object::ELFFile<ELFT> &obj) {
   ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
-  StringRef shstrtab = CHECK2(obj.getSectionStringTable(objSections), this);
+  StringRef shstrtab = !ownedShstrtab.empty()
+                           ? ownedShstrtab
+                           : CHECK2(obj.getSectionStringTable(objSections), this);
   uint64_t size = objSections.size();
   SmallVector<ArrayRef<Elf_Word>, 0> selectedGroups;
   ArrayRef<uint32_t> keptGroups = this->keptGroups;
@@ -918,10 +1307,13 @@ void ObjFile<ELFT>::initializeSections(const llvm::object::ELFFile<ELFT> &obj) {
     case SHT_NOBITS:
     case SHT_INIT_ARRAY:
     case SHT_FINI_ARRAY:
-    case SHT_PREINIT_ARRAY:
-      this->sections[i] =
-          createInputSection(i, sec, check(obj.getSectionName(sec, shstrtab)));
+    case SHT_PREINIT_ARRAY: {
+      StringRef name = !ownedShstrtab.empty()
+                           ? StringRef(shstrtab.data() + sec.sh_name)
+                           : check(obj.getSectionName(sec, shstrtab));
+      this->sections[i] = createInputSection(i, sec, name);
       break;
+    }
     case SHT_LLVM_LTO:
       // Discard .llvm.lto in a relocatable link that does not use the bitcode.
       // The concatenated output does not properly reflect the linking
@@ -1383,6 +1775,8 @@ template <class ELFT> void ObjFile<ELFT>::initDynDbgSymbols() {
 }
 
 template <class ELFT> void ObjFile<ELFT>::initSectionsAndLocalSyms() {
+  if (sectionsInitialized)
+    return;
   if (!justSymbols)
     initializeSections(getObj());
 
@@ -1429,11 +1823,202 @@ template <class ELFT> void ObjFile<ELFT>::initSectionsAndLocalSyms() {
   }
 }
 
+template <class ELFT>
+void ObjFile<ELFT>::compactStreamedObject(ArrayRef<uint8_t> rawBuf) {
+  if (!isStreamed || justSymbols || dynDbgSec)
+    return;
+
+  ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
+  ArrayRef<Elf_Sym> eSyms = this->getELFSyms<ELFT>();
+
+  // Save the minimal 16-byte/symbol metadata needed by postParse() later in a
+  // phase-scoped mmap arena freed immediately after postParse().
+  if (eSyms.size() > firstGlobal) {
+    numCompactGlobalSyms = eSyms.size() - firstGlobal;
+    compactGlobalSymsPtr = reinterpret_cast<CompactGlobalSym *>(
+        streamedPostParseArena().allocate(
+            numCompactGlobalSyms * sizeof(CompactGlobalSym),
+            alignof(CompactGlobalSym)));
+    for (size_t i = firstGlobal, end = eSyms.size(); i != end; ++i) {
+      const Elf_Sym &eSym = eSyms[i];
+      compactGlobalSymsPtr[i - firstGlobal] = {
+          eSym.st_shndx, eSym.getBinding(), eSym.getType(), eSym.st_value};
+    }
+  }
+
+  size_t blobBytes = 0;
+  size_t relaBytes = 0;
+  size_t ehRelaBytes = 0;
+  size_t numRelaSpans = 0;
+  uint32_t minTextOff = UINT32_MAX;
+  uint32_t maxTextEnd = 0;
+
+  if (addrsigSec) {
+    hasAddrsig = true;
+    blobBytes += alignTo<8>(static_cast<size_t>(addrsigSec->sh_size));
+  }
+
+  for (size_t i = 0, n = sections.size(); i != n; ++i) {
+    InputSectionBase *s = sections[i];
+    if (!s || s == ctx.discardedSec)
+      continue;
+    if (s->relSecIdx != 0) {
+      const Elf_Shdr &rsh = objSections[s->relSecIdx];
+      if (s->kind() == SectionBase::EHFrame)
+        ehRelaBytes += static_cast<size_t>(rsh.sh_size);
+      else
+        relaBytes += static_cast<size_t>(rsh.sh_size);
+      ++numRelaSpans;
+    }
+    if (s->bss || s->size == 0 || s->compressed)
+      continue;
+    const Elf_Shdr &sh = objSections[i];
+    if (s->kind() == SectionBase::Regular && s->type == SHT_PROGBITS &&
+        (s->flags & SHF_EXECINSTR) &&
+        sh.sh_offset + sh.sh_size <= UINT32_MAX) {
+      minTextOff = std::min(minTextOff, static_cast<uint32_t>(sh.sh_offset));
+      maxTextEnd = std::max(maxTextEnd,
+                            static_cast<uint32_t>(sh.sh_offset + sh.sh_size));
+    } else {
+      blobBytes += alignTo<8>(static_cast<size_t>(s->size));
+    }
+  }
+
+  if (blobBytes > 0)
+    ownedBlob = std::make_unique<uint8_t[]>(blobBytes);
+  uint8_t *relaDstBase =
+      relaBytes > 0 ? streamedRelaArena().allocate(relaBytes, 8) : nullptr;
+  uint8_t *ehRelaDstBase =
+      ehRelaBytes > 0 ? streamedEhRelaArena().allocate(ehRelaBytes, 8)
+                      : nullptr;
+  ownedRelasPtr = relaDstBase;
+  ownedEhRelaPtr = ehRelaDstBase;
+  compactRelas.reserve(numRelaSpans);
+
+  size_t blobPos = 0;
+  size_t relaPos = 0;
+  size_t ehRelaPos = 0;
+
+  if (addrsigSec) {
+    size_t sz = static_cast<size_t>(addrsigSec->sh_size);
+    if (sz > 0) {
+      memcpy(ownedBlob.get() + blobPos, rawBuf.data() + addrsigSec->sh_offset,
+             sz);
+      ownedAddrsig = ArrayRef<uint8_t>(ownedBlob.get() + blobPos, sz);
+      blobPos += alignTo<8>(sz);
+    } else {
+      ownedAddrsig = {};
+    }
+  }
+
+  for (size_t i = 0, n = sections.size(); i != n; ++i) {
+    InputSectionBase *s = sections[i];
+    if (!s || s == ctx.discardedSec)
+      continue;
+    if (s->relSecIdx != 0) {
+      const Elf_Shdr &rsh = objSections[s->relSecIdx];
+      size_t rsz = static_cast<size_t>(rsh.sh_size);
+      uint32_t cnt = static_cast<uint32_t>(rsz / sizeof(Elf_Rela));
+      uint8_t isEh = (s->kind() == SectionBase::EHFrame) ? 1 : 0;
+      uint32_t dstOff;
+      if (isEh) {
+        dstOff = static_cast<uint32_t>(ehRelaPos);
+        if (rsz > 0)
+          memcpy(ehRelaDstBase + ehRelaPos, rawBuf.data() + rsh.sh_offset, rsz);
+        ehRelaPos += rsz;
+      } else {
+        dstOff = static_cast<uint32_t>(relaPos);
+        if (rsz > 0)
+          memcpy(relaDstBase + relaPos, rawBuf.data() + rsh.sh_offset, rsz);
+        relaPos += rsz;
+      }
+      compactRelas.push_back({dstOff, cnt, isEh});
+      s->relSecIdx = static_cast<uint32_t>(compactRelas.size());
+    }
+    if (s->bss || s->size == 0 || s->compressed)
+      continue;
+    const Elf_Shdr &sh = objSections[i];
+    if (s->kind() == SectionBase::Regular && s->type == SHT_PROGBITS &&
+        (s->flags & SHF_EXECINSTR) &&
+        sh.sh_offset + sh.sh_size <= UINT32_MAX) {
+      s->setDeferredFileOffset(sh.sh_offset);
+    } else {
+      size_t sz = static_cast<size_t>(s->size);
+      memcpy(ownedBlob.get() + blobPos, rawBuf.data() + sh.sh_offset, sz);
+      s->content_ = ownedBlob.get() + blobPos;
+      blobPos += alignTo<8>(sz);
+    }
+  }
+
+  if (minTextOff < maxTextEnd) {
+    textFileMinOff = minTextOff;
+    textFileMaxEnd = maxTextEnd;
+  }
+  addrsigSec = nullptr;
+  elfShdrs = nullptr;
+  elfSyms = nullptr;
+  mb = MemoryBufferRef("", getName());
+  isCompacted = true;
+}
+
 // Called after all ObjFile::parse is called for all ObjFiles. This checks
 // duplicate symbols and may do symbol property merge in the future.
 template <class ELFT> void ObjFile<ELFT>::postParse() {
   static std::mutex mu;
   InputSection *discarded = ctx.discardedSec;
+  if (isCompacted) {
+    for (size_t idx = 0, end = numCompactGlobalSyms; idx != end; ++idx) {
+      size_t i = firstGlobal + idx;
+      const CompactGlobalSym &gs = compactGlobalSymsPtr[idx];
+      Symbol &sym = *symbols[i];
+      uint32_t secIdx = gs.secIdx;
+      uint8_t binding = gs.binding;
+      if (LLVM_UNLIKELY(binding != STB_GLOBAL && binding != STB_WEAK &&
+                        binding != STB_GNU_UNIQUE))
+        Err(ctx) << this << ": symbol (" << i
+                 << ") has invalid binding: " << (int)binding;
+      if (LLVM_UNLIKELY(sym.isTls() != (gs.type == STT_TLS)) &&
+          gs.type != STT_NOTYPE &&
+          !(sym.type == STT_NOTYPE && isa_and_nonnull<BitcodeFile>(sym.file)))
+        Err(ctx) << "TLS attribute mismatch: " << &sym << "\n>>> in "
+                 << sym.file << "\n>>> in " << this;
+      if (!sym.isDefined() || secIdx == SHN_UNDEF)
+        continue;
+      if (LLVM_UNLIKELY(secIdx >= SHN_LORESERVE)) {
+        if (secIdx == SHN_COMMON)
+          continue;
+        secIdx = 0;
+      }
+      if (LLVM_UNLIKELY(secIdx >= sections.size())) {
+        Err(ctx) << this << ": invalid section index: " << secIdx;
+        continue;
+      }
+      InputSectionBase *sec = sections[secIdx];
+      if (sec == discarded) {
+        if (sym.traced) {
+          printTraceSymbol(Undefined{this, sym.getName(), sym.binding,
+                                     sym.stOther, sym.type, secIdx},
+                           sym.getName());
+        }
+        if (sym.file == this) {
+          std::lock_guard<std::mutex> lock(mu);
+          ctx.nonPrevailingSyms.emplace_back(&sym, secIdx);
+        }
+        continue;
+      }
+      if (sym.file == this) {
+        cast<Defined>(sym).section = sec;
+        continue;
+      }
+      if (sym.binding == STB_WEAK || binding == STB_WEAK)
+        continue;
+      std::lock_guard<std::mutex> lock(mu);
+      ctx.duplicates.push_back({&sym, this, sec, gs.value});
+    }
+    compactGlobalSymsPtr = nullptr;
+    numCompactGlobalSyms = 0;
+    return;
+  }
   ArrayRef<Elf_Sym> eSyms = this->getELFSyms<ELFT>();
   for (size_t i = firstGlobal, end = eSyms.size(); i != end; ++i) {
     const Elf_Sym &eSym = eSyms[i];

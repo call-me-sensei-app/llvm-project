@@ -11,7 +11,8 @@
 
 #include "ConcatOutputSection.h"
 #include "SyntheticSections.h"
-#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include <vector>
 
 namespace lld::macho {
 
@@ -26,9 +27,13 @@ public:
 protected:
   UnwindInfoSection();
 
-  llvm::MapVector<std::pair<const InputSection *, uint64_t /*Defined::value*/>,
-                  const Defined *>
-      symbols;
+  void resolveZeroOverrides();
+
+  std::vector<const Defined *> symbols;
+  llvm::DenseMap<const InputSection *, const Defined *> zeroOverrides;
+  llvm::DenseMap<std::pair<const InputSection *, uint64_t /*Defined::value*/>,
+                 size_t>
+      nonZeroSymbols;
   bool allEntriesAreOmitted = true;
 };
 

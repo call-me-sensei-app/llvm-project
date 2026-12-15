@@ -36,6 +36,20 @@ void addNonLazyBindingEntries(const Symbol *, const InputSection *,
 
 extern OutputSection *firstTLVDataSection;
 
+struct OutputBufferState {
+  const uint8_t *buf;
+  uint64_t fileOff;
+};
+OutputBufferState swapThreadLocalOutputBuffer(OutputBufferState next);
+uint64_t getOutputFileOffset(const void *loc);
+
+struct ScopedOutputBuffer {
+  OutputBufferState prev;
+  ScopedOutputBuffer(const uint8_t *buf, uint64_t fileOff)
+      : prev(swapThreadLocalOutputBuffer({buf, fileOff})) {}
+  ~ScopedOutputBuffer() { swapThreadLocalOutputBuffer(prev); }
+};
+
 } // namespace lld::macho
 
 #endif

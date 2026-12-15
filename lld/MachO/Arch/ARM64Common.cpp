@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Arch/ARM64Common.h"
+#include "Writer.h"
 
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/Support/Endian.h"
@@ -143,7 +144,7 @@ static void reportUnalignedLdrStr(Twine loc, uint64_t va, int align,
 
 void macho::reportUnalignedLdrStr(void *loc, const Relocation &r, uint64_t va,
                                   int align) {
-  uint64_t off = reinterpret_cast<const uint8_t *>(loc) - in.bufferStart;
+  uint64_t off = getOutputFileOffset(loc);
   const InputSection *isec = offsetToInputSection(&off);
   std::string locStr = isec ? isec->getLocation(off) : "(invalid location)";
   ::reportUnalignedLdrStr(locStr, va, align, dyn_cast<Symbol *>(r.referent));

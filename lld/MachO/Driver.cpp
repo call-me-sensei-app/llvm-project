@@ -53,6 +53,11 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/Threading.h"
 #include "llvm/Support/TimeProfiler.h"
+#if !_WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TextAPI/Architecture.h"
 #include "llvm/TextAPI/PackedVersion.h"
@@ -289,6 +294,11 @@ struct DeferredFile {
   bool isReexport = false;
   bool isHidden = false;
   bool isExplicit = true;
+  bool hasBuffer = false;
+  bool hasModTime = false;
+  bool isStreamableObj = false;
+  uint32_t modTime = 0;
+  uint64_t fileSize = 0;
 };
 using DeferredFiles = std::vector<DeferredFile>;
 
@@ -349,8 +359,10 @@ void multiThreadedPageInBackground(DeferredFiles &deferred) {
 #endif
 
   auto preloadDeferredFile = [&](const DeferredFile &deferredFile) {
+    if (!deferredFile.hasBuffer)
+      return;
     const StringRef &buff = deferredFile.buffer.getBuffer();
-    if (buff.size() > largeArchive)
+    if (buff.empty() || buff.size() > largeArchive)
       return;
 
 #ifndef NDEBUG
@@ -410,7 +422,9 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
                               LoadType loadType, bool isLazy = false,
                               bool isExplicit = true,
                               bool isBundleLoader = false,
-                              bool isForceHidden = false) {
+                              bool isForceHidden = false,
+                              bool onlyExistingInSymtab = false,
+                              std::optional<uint32_t> precomputedModTime = {}) {
   if (!buffer)
     return nullptr;
   MemoryBufferRef mbref = *buffer;
@@ -523,13 +537,16 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
     break;
   }
   case file_magic::macho_object:
-    newFile = make<ObjFile>(mbref, getModTime(path), "", isLazy);
+    newFile = make<ObjFile>(
+        mbref, precomputedModTime ? *precomputedModTime : getModTime(path), "",
+        isLazy);
     break;
   case file_magic::macho_dynamically_linked_shared_lib:
   case file_magic::macho_dynamically_linked_shared_lib_stub:
   case file_magic::tapi_file:
     if (DylibFile *dylibFile =
-            loadDylib(mbref, nullptr, /*isBundleLoader=*/false, isExplicit))
+            loadDylib(mbref, nullptr, /*isBundleLoader=*/false, isExplicit,
+                      onlyExistingInSymtab))
       newFile = dylibFile;
     break;
   case file_magic::bitcode:
@@ -602,22 +619,349 @@ static void deferFile(StringRef path, bool isLazy, DeferredFiles &deferred,
                       bool isNeeded = false, bool isWeak = false,
                       bool isReexport = false, bool isHidden = false,
                       bool isExplicit = true) {
-  std::optional<MemoryBufferRef> buffer = readFile(path);
-  if (!buffer)
-    return;
-  if (config->readWorkers)
-    deferred.push_back({path, isLazy, *buffer, loadType, isNeeded, isWeak,
-                        isReexport, isHidden, isExplicit});
-  else {
-    if (loadedObjectFrameworks.contains(path))
-      return;
+  deferred.push_back({path, isLazy, MemoryBufferRef(), loadType, isNeeded,
+                      isWeak, isReexport, isHidden, isExplicit,
+                      /*hasBuffer=*/false, /*hasModTime=*/false,
+                      /*isStreamableObj=*/false, 0, 0});
+}
 
-    InputFile *file =
-        processFile(buffer, nullptr, path, loadType, isLazy, isExplicit,
-                    /*isBundleLoader=*/false, isHidden);
-    applyDylibMetadata(file, isNeeded, isWeak, isReexport);
-    checkAndCacheFramework(file, path);
+static bool isDylibMagic(file_magic magic) {
+  return magic == file_magic::macho_dynamically_linked_shared_lib ||
+         magic == file_magic::macho_dynamically_linked_shared_lib_stub ||
+         magic == file_magic::tapi_file;
+}
+
+static void openDeferredFiles(DeferredFiles &deferred) {
+  if (deferred.empty())
+    return;
+
+#if !_WIN32
+  const bool allowStreamObj =
+      !tar && target->wordSize == 8 && config->outputType != MH_OBJECT &&
+      config->bpCompressionSortSpecs.empty() &&
+      !config->bpCompressionSortStartupFunctions &&
+      config->irpgoProfilePath.empty();
+#else
+  const bool allowStreamObj = false;
+#endif
+
+  if (!allowStreamObj &&
+      (deferred.size() < 4 || parallel::strategy.compute_thread_count() <= 1)) {
+    for (DeferredFile &file : deferred) {
+      if (std::optional<MemoryBufferRef> buf = readFile(file.path)) {
+        file.buffer = *buf;
+        file.hasBuffer = true;
+      }
+    }
+    return;
   }
+
+  struct OpenResult {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr{std::error_code()};
+    uint32_t modTime = 0;
+    uint64_t fileSize = 0;
+    bool hasModTime = false;
+    bool isStreamableObj = false;
+  };
+
+  SmallVector<StringRef, 0> uniquePaths;
+  SmallVector<bool, 0> streamCandidate;
+  DenseMap<CachedHashStringRef, size_t> pathToIdx;
+  SmallVector<size_t, 0> fileToUnique(deferred.size(), SIZE_MAX);
+  for (size_t i = 0; i < deferred.size(); ++i) {
+    CachedHashStringRef key(deferred[i].path);
+    if (cachedReads.contains(key))
+      continue;
+    auto [it, inserted] = pathToIdx.try_emplace(key, uniquePaths.size());
+    if (inserted) {
+      uniquePaths.push_back(deferred[i].path);
+      bool canStream = allowStreamObj && !deferred[i].isLazy &&
+                       !deferred[i].isHidden &&
+                       !deferred[i].path.contains(".framework");
+      streamCandidate.push_back(canStream);
+    } else {
+      // Duplicate path on the command line: keep in cachedReads normally.
+      streamCandidate[it->second] = false;
+    }
+    fileToUnique[i] = it->second;
+  }
+
+  std::vector<OpenResult> results(uniquePaths.size());
+  if (!uniquePaths.empty()) {
+    const bool needModTime = !config->zeroModTime;
+    auto probeOne = [&](size_t i) {
+      StringRef path = uniquePaths[i];
+#if !_WIN32
+      if (streamCandidate[i]) {
+        SmallString<256> pathBuf(path);
+        int fd = ::open(pathBuf.c_str(), O_RDONLY);
+        if (fd >= 0) {
+          struct stat st;
+          if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_size >= 4096) {
+            MachO::mach_header_64 hdr;
+            if (::pread(fd, &hdr, sizeof(hdr), 0) ==
+                    static_cast<ssize_t>(sizeof(hdr)) &&
+                hdr.magic == MachO::MH_MAGIC_64 &&
+                hdr.filetype == MachO::MH_OBJECT) {
+              ::close(fd);
+              results[i].isStreamableObj = true;
+              results[i].fileSize = static_cast<uint64_t>(st.st_size);
+              if (needModTime) {
+                results[i].modTime = static_cast<uint32_t>(st.st_mtime);
+                results[i].hasModTime = true;
+              }
+              return;
+            }
+          }
+          ::close(fd);
+        }
+      }
+#endif
+      results[i].mbOrErr =
+          MemoryBuffer::getFile(path, false, /*RequiresNullTerminator=*/false);
+      if (needModTime && results[i].mbOrErr) {
+        fs::file_status st;
+        if (!fs::status(path, st) && fs::exists(st)) {
+          results[i].modTime = getModTime(st);
+          results[i].hasModTime = true;
+        }
+      }
+    };
+
+    if (uniquePaths.size() >= 4 &&
+        parallel::strategy.compute_thread_count() > 1)
+      parallelFor(0, uniquePaths.size(), probeOne);
+    else
+      for (size_t i = 0; i < uniquePaths.size(); ++i)
+        probeOne(i);
+  }
+
+  std::vector<bool> registered(uniquePaths.size(), false);
+  for (size_t i = 0; i < deferred.size(); ++i) {
+    DeferredFile &file = deferred[i];
+    CachedHashStringRef key(file.path);
+    auto cachedIt = cachedReads.find(key);
+    if (cachedIt != cachedReads.end()) {
+      file.buffer = cachedIt->second;
+      file.hasBuffer = true;
+      if (fileToUnique[i] != SIZE_MAX && results[fileToUnique[i]].hasModTime) {
+        file.modTime = results[fileToUnique[i]].modTime;
+        file.hasModTime = true;
+      }
+      continue;
+    }
+
+    size_t uIdx = fileToUnique[i];
+    assert(uIdx != SIZE_MAX);
+    OpenResult &res = results[uIdx];
+    if (res.isStreamableObj) {
+      file.isStreamableObj = true;
+      file.fileSize = res.fileSize;
+      file.modTime = res.modTime;
+      file.hasModTime = res.hasModTime;
+      continue;
+    }
+    if (!registered[uIdx]) {
+      registered[uIdx] = true;
+      if (std::error_code ec = res.mbOrErr.getError()) {
+        error("cannot open " + file.path + ": " + ec.message());
+        continue;
+      }
+      if (std::optional<MemoryBufferRef> mbref =
+              registerMemoryBuffer(file.path, std::move(*res.mbOrErr))) {
+        file.buffer = *mbref;
+        file.hasBuffer = true;
+        file.modTime = res.modTime;
+        file.hasModTime = res.hasModTime;
+      }
+    } else if (auto it = cachedReads.find(key); it != cachedReads.end()) {
+      file.buffer = it->second;
+      file.hasBuffer = true;
+      file.modTime = res.modTime;
+      file.hasModTime = res.hasModTime;
+    }
+  }
+}
+
+static void processDeferredFiles(DeferredFiles &deferred,
+                                 bool allowSelectiveTailDylibs) {
+  openDeferredFiles(deferred);
+
+#if LLVM_ENABLE_THREADS
+  if (config->readWorkers)
+    multiThreadedPageIn(deferred);
+#endif
+
+  // Find the start of any contiguous tail of non-lazy dylib/TBD files.
+  size_t tailDylibStart = deferred.size();
+  if (allowSelectiveTailDylibs) {
+    while (tailDylibStart > 0) {
+      const DeferredFile &f = deferred[tailDylibStart - 1];
+      if (!f.hasBuffer || f.isLazy ||
+          !isDylibMagic(identify_magic(f.buffer.getBuffer())))
+        break;
+      --tailDylibStart;
+    }
+  }
+
+  DeferredFiles archiveContents;
+  DeferredFiles *archiveContentsPtr =
+      config->readWorkers ? &archiveContents : nullptr;
+  bool hasBitcode = false;
+  bool hasLazy = false;
+  bool hasLocalPersonality = false;
+  bool checkedTailEligibility = false;
+  bool canUseSelectiveTail = false;
+  bool usedSelectiveDylib = false;
+
+  const bool allowParallelObj = parallel::strategy.compute_thread_count() > 1;
+
+  for (size_t i = 0; i < deferred.size();) {
+    DeferredFile &file = deferred[i];
+    if (!file.hasBuffer && !file.isStreamableObj) {
+      ++i;
+      continue;
+    }
+    if (loadedObjectFrameworks.contains(file.path)) {
+      ++i;
+      continue;
+    }
+
+    // Stream contiguous runs of standalone eager 64-bit Mach-O object files
+    // without keeping all .o files permanently mmapped.
+    if (file.isStreamableObj && !hasLazy) {
+      size_t j = i + 1;
+      while (j < deferred.size() && deferred[j].isStreamableObj &&
+             !loadedObjectFrameworks.contains(deferred[j].path))
+        ++j;
+      SmallVector<StreamedObjDesc, 0> descs;
+      descs.reserve(j - i);
+      for (size_t k = i; k < j; ++k) {
+        const DeferredFile &f = deferred[k];
+        uint32_t mtime = f.hasModTime ? f.modTime : getModTime(f.path);
+        descs.push_back({f.path, mtime, f.fileSize});
+      }
+      SmallVector<ObjFile *, 0> parsedObjs;
+      parseStreamedObjFilesBatch(descs, parsedObjs);
+      for (ObjFile *obj : parsedObjs)
+        hasLocalPersonality |= obj->hasLocalPersonality;
+      i = j;
+      continue;
+    }
+    if (file.isStreamableObj) {
+      // Fallback when preceded by lazy objects/archives: load normally.
+      if (std::optional<MemoryBufferRef> buf = readFile(file.path)) {
+        file.buffer = *buf;
+        file.hasBuffer = true;
+      } else {
+        ++i;
+        continue;
+      }
+    }
+
+    // Batch contiguous runs of eager Mach-O object files for parallel parsing.
+    if (allowParallelObj && !hasLazy && !file.isLazy &&
+        !file.path.contains(".framework") &&
+        identify_magic(file.buffer.getBuffer()) == file_magic::macho_object) {
+      size_t j = i + 1;
+      while (j < deferred.size()) {
+        const DeferredFile &next = deferred[j];
+        if (!next.hasBuffer || next.isLazy ||
+            next.path.contains(".framework") ||
+            loadedObjectFrameworks.contains(next.path) ||
+            identify_magic(next.buffer.getBuffer()) !=
+                file_magic::macho_object)
+          break;
+        ++j;
+      }
+      if (j - i >= 4) {
+        SmallVector<ObjFile *, 0> batch;
+        batch.reserve(j - i);
+        for (size_t k = i; k < j; ++k) {
+          const DeferredFile &f = deferred[k];
+          uint32_t mtime = f.hasModTime ? f.modTime : getModTime(f.path);
+          batch.push_back(make<ObjFile>(f.buffer, mtime, "", /*lazy=*/false,
+                                        /*forceHidden=*/false,
+                                        /*compatArch=*/true,
+                                        /*builtFromBitcode=*/false,
+                                        /*deferParse=*/true));
+        }
+        parseObjFilesBatch(batch);
+        for (ObjFile *obj : batch)
+          hasLocalPersonality |= obj->hasLocalPersonality;
+        i = j;
+        continue;
+      }
+    }
+
+    bool onlyExisting = false;
+    if (allowSelectiveTailDylibs && i >= tailDylibStart) {
+      if (!checkedTailEligibility) {
+        checkedTailEligibility = true;
+        canUseSelectiveTail = !hasBitcode && !hasLazy && !hasLocalPersonality &&
+                              unprocessedLCLinkerOptions.empty() &&
+                              config->exportedSymbols.globs.empty() &&
+                              config->aliasedSymbols.empty() &&
+                              !config->exportDynamic;
+        if (canUseSelectiveTail) {
+          for (Symbol *sym : symtab->getSymbols()) {
+            if (isa<Undefined>(sym) &&
+                ObjCStubsSection::isObjCStubSymbol(sym)) {
+              canUseSelectiveTail = false;
+              break;
+            }
+          }
+        }
+      }
+      onlyExisting = canUseSelectiveTail;
+      if (onlyExisting)
+        usedSelectiveDylib = true;
+    }
+
+    std::optional<uint32_t> preModTime;
+    if (file.hasModTime)
+      preModTime = file.modTime;
+    InputFile *inputFile = processFile(
+        file.buffer, archiveContentsPtr, file.path, file.loadType, file.isLazy,
+        file.isExplicit, /*isBundleLoader=*/false, file.isHidden, onlyExisting,
+        preModTime);
+    applyDylibMetadata(inputFile, file.isNeeded, file.isWeak, file.isReexport);
+    checkAndCacheFramework(inputFile, file.path);
+
+    if (auto *obj = dyn_cast_or_null<ObjFile>(inputFile)) {
+      hasLocalPersonality |= obj->hasLocalPersonality;
+      hasLazy |= obj->lazy;
+    } else if (auto *bc = dyn_cast_or_null<BitcodeFile>(inputFile)) {
+      hasBitcode = true;
+      hasLazy |= bc->lazy;
+    } else if (auto *archive = dyn_cast_or_null<ArchiveFile>(inputFile)) {
+      hasLazy = true;
+      if (config->readWorkers)
+        archive->addLazySymbols();
+    }
+    ++i;
+  }
+
+  // If selective tail-dylib loading left any unresolved Undefined symbols and
+  // diagnostics will be emitted, populate remaining dylib symbols so typo
+  // suggestions remain identical.
+  if (usedSelectiveDylib &&
+      (config->undefinedSymbolTreatment == UndefinedSymbolTreatment::error ||
+       config->undefinedSymbolTreatment == UndefinedSymbolTreatment::warning)) {
+    bool hasUnresolvedUndef = llvm::any_of(
+        symtab->getSymbols(), [](Symbol *s) { return isa<Undefined>(s); });
+    if (hasUnresolvedUndef)
+      populateDeferredDylibSymbols();
+  }
+
+#if LLVM_ENABLE_THREADS
+  if (config->readWorkers) {
+    if (!archiveContents.empty())
+      multiThreadedPageIn(archiveContents);
+    pageInQueue.stopAllWork = true;
+  }
+#endif
 }
 
 static std::vector<StringRef> missingAutolinkWarnings;
@@ -733,17 +1077,7 @@ void macho::resolveLCLinkerOptions() {
                  /*isExplicit=*/false, LoadType::LCLinkerOption, deferred);
     }
 
-    for (auto &file : deferred) {
-      if (loadedObjectFrameworks.contains(file.path))
-        continue;
-
-      auto inputFile = processFile(file.buffer, nullptr, file.path,
-                                   file.loadType, file.isLazy, file.isExplicit,
-                                   /*isBundleLoader=*/false, file.isHidden);
-      applyDylibMetadata(inputFile, file.isNeeded, file.isWeak,
-                         file.isReexport);
-      checkAndCacheFramework(inputFile, file.path);
-    }
+    processDeferredFiles(deferred, /*allowSelectiveTailDylibs=*/false);
   }
 }
 
@@ -1525,32 +1859,7 @@ static void createFiles(const InputArgList &args) {
     }
   }
 
-#if LLVM_ENABLE_THREADS
-  if (config->readWorkers) {
-    multiThreadedPageIn(deferredFiles);
-
-    DeferredFiles archiveContents;
-    for (auto &file : deferredFiles) {
-      if (loadedObjectFrameworks.contains(file.path))
-        continue;
-
-      auto inputFile = processFile(file.buffer, &archiveContents, file.path,
-                                   file.loadType, file.isLazy, file.isExplicit,
-                                   /*isBundleLoader=*/false, file.isHidden);
-      applyDylibMetadata(inputFile, file.isNeeded, file.isWeak,
-                         file.isReexport);
-      checkAndCacheFramework(inputFile, file.path);
-
-      if (ArchiveFile *archive = dyn_cast<ArchiveFile>(inputFile))
-        archive->addLazySymbols();
-    }
-
-    if (!archiveContents.empty())
-      multiThreadedPageIn(archiveContents);
-
-    pageInQueue.stopAllWork = true;
-  }
-#endif
+  processDeferredFiles(deferredFiles, /*allowSelectiveTailDylibs=*/true);
 }
 
 static void gatherInputSections() {
@@ -2642,6 +2951,8 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
   if (errorCount() != 0 || config->strictAutoLink)
     for (const auto &warning : missingAutolinkWarnings)
       warn(warning);
+
+  releaseStreamedUnwindArena();
 
   return errorCount() == 0;
 }

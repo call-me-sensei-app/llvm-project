@@ -46,6 +46,7 @@
 #include "lld/Common/TargetOptionsCommandFlags.h"
 #include "lld/Common/Version.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -58,6 +59,11 @@
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/GlobPattern.h"
+#if !_WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
@@ -235,6 +241,59 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
 void LinkerDriver::addFile(StringRef path, bool withLOption) {
   using namespace sys::fs;
 
+#if !_WIN32
+  if (deferLoad && ctx.arg.mmapOutputFile && !withLOption && !inLib &&
+      !inWholeArchive && !ctx.tar && !ctx.arg.formatBinary &&
+      !ctx.arg.fatLTOObjects && !ctx.arg.relocatable && !ctx.arg.emitRelocs &&
+      !ctx.arg.compressDebugSections && ctx.arg.compressSections.empty() &&
+      !ctx.arg.fixCortexA53Errata843419 && !ctx.arg.oFormatBinary &&
+      ctx.arg.bpCompressionSortSpecs.empty() &&
+      !ctx.arg.bpCompressionSortStartupFunctions &&
+      ctx.arg.irpgoProfilePath.empty() &&
+      !ctx.arg.ltoValidateAllVtablesHaveTypeInfos &&
+      ctx.arg.chroot.empty() && ctx.arg.remapInputs.empty() &&
+      ctx.arg.remapInputsWildcards.empty() &&
+      (ctx.arg.emachine == EM_NONE || ctx.arg.emachine == EM_AARCH64)) {
+    SmallString<256> pathBuf(path);
+    int fd = ::open(pathBuf.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      struct stat st;
+      ELF64LE::Ehdr ehdr;
+      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096 &&
+          ::pread(fd, &ehdr, sizeof(ehdr), 0) ==
+              static_cast<ssize_t>(sizeof(ehdr)) &&
+          memcmp(ehdr.e_ident, ElfMagic, 4) == 0 &&
+          ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
+          ehdr.e_ident[EI_DATA] == ELFDATA2LSB && ehdr.e_type == ET_REL &&
+          ehdr.e_machine == EM_AARCH64) {
+        ::close(fd);
+        StringRef savedPath = ctx.saver.save(path);
+        Log(ctx) << savedPath;
+        ctx.arg.dependencyFiles.insert(llvm::CachedHashString(savedPath));
+        LoadJob job{MemoryBufferRef(),
+                    savedPath,
+                    LoadJob::StreamedObj,
+                    inWholeArchive,
+                    inLib,
+                    ctx.arg.asNeeded,
+                    withLOption,
+                    ehdr.e_ident[EI_OSABI],
+                    ehdr.e_ident[EI_ABIVERSION],
+                    nextGroupId,
+                    static_cast<uint64_t>(st.st_size),
+                    {},
+                    {},
+                    {}};
+        loadJobs.push_back(std::move(job));
+        if (!isInGroup)
+          ++nextGroupId;
+        return;
+      }
+      ::close(fd);
+    }
+  }
+#endif
+
   std::optional<MemoryBufferRef> buffer = readFile(ctx, path);
   if (!buffer)
     return;
@@ -274,7 +333,10 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
                       inLib,
                       ctx.arg.asNeeded,
                       withLOption,
+                      0,
+                      0,
                       nextGroupId,
+                      0,
                       {},
                       {},
                       {}});
@@ -711,6 +773,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   {
     llvm::TimeTraceScope timeScope("ExecuteLinker");
+    llvm::scope_exit releaseStreamedArenas([&]() {
+      if (!ctx.inDynDbgLink) {
+        releaseStreamedPostParseArena();
+        releaseStreamedEhRelaArena();
+        releaseStreamedRelaArena();
+      }
+    });
 
     createFiles(args);
     if (errCount(ctx))
@@ -2152,9 +2221,16 @@ void LinkerDriver::loadFiles() {
 
   {
     llvm::TimeTraceScope timeScope("Parallel load");
-    parallelFor(0, loadJobs.size(), [&](size_t i) {
+    bool allStreamed = llvm::all_of(loadJobs, [](const LoadJob &job) {
+      return job.kind == LoadJob::StreamedObj;
+    });
+    auto runJob = [&](size_t i) {
       LoadJob &job = loadJobs[i];
       switch (job.kind) {
+      case LoadJob::StreamedObj:
+        job.out.push_back(createStreamedObjFile(
+            ctx, job.path, job.fileSize, job.osabi, job.abiVersion));
+        break;
       case LoadJob::Obj:
       case LoadJob::Bitcode:
         job.out.push_back(makeFile(job.mbref,
@@ -2203,7 +2279,13 @@ void LinkerDriver::loadFiles() {
       }
       for (auto &m : job.out)
         m->groupId = job.groupId;
-    });
+    };
+    if (allStreamed || loadJobs.size() <= 1) {
+      for (size_t i = 0; i < loadJobs.size(); ++i)
+        runJob(i);
+    } else {
+      parallelFor(0, loadJobs.size(), runJob);
+    }
   }
 
   size_t numFiles = 0;
@@ -2238,22 +2320,169 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
   nextGroupId = 0;
   isInGroup = false;
   bool hasInput = false, hasScript = false;
+  SmallVector<StringRef, 0> pendingInputs;
+  auto flushPendingInputs = [&]() {
+    if (pendingInputs.empty())
+      return;
+#if !_WIN32
+    if (pendingInputs.size() >= 4 && ctx.arg.threadCount > 1 &&
+        ctx.arg.mmapOutputFile && !inLib && !inWholeArchive && !ctx.tar &&
+        !ctx.arg.formatBinary && !ctx.arg.fatLTOObjects &&
+        !ctx.arg.relocatable && !ctx.arg.emitRelocs &&
+        !ctx.arg.compressDebugSections && ctx.arg.compressSections.empty() &&
+        !ctx.arg.fixCortexA53Errata843419 && !ctx.arg.oFormatBinary &&
+        ctx.arg.bpCompressionSortSpecs.empty() &&
+        !ctx.arg.bpCompressionSortStartupFunctions &&
+        ctx.arg.irpgoProfilePath.empty() &&
+        !ctx.arg.ltoValidateAllVtablesHaveTypeInfos &&
+        ctx.arg.chroot.empty() && ctx.arg.remapInputs.empty() &&
+        ctx.arg.remapInputsWildcards.empty() &&
+        (ctx.arg.emachine == EM_NONE || ctx.arg.emachine == EM_AARCH64)) {
+      struct ProbeResult {
+        bool streamed = false;
+        uint64_t fileSize = 0;
+        uint8_t osabi = 0;
+        uint8_t abiVersion = 0;
+        std::unique_ptr<MemoryBuffer> mb;
+        std::error_code ec;
+      };
+      std::vector<ProbeResult> results(pendingInputs.size());
+      parallelFor(0, pendingInputs.size(), [&](size_t i) {
+        StringRef path = pendingInputs[i];
+        SmallString<256> pathBuf(path);
+        int fd = ::open(pathBuf.c_str(), O_RDONLY);
+        if (fd >= 0) {
+          struct stat st;
+          ELF64LE::Ehdr ehdr;
+          if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_size >= 4096 &&
+              ::pread(fd, &ehdr, sizeof(ehdr), 0) ==
+                  static_cast<ssize_t>(sizeof(ehdr)) &&
+              memcmp(ehdr.e_ident, ElfMagic, 4) == 0 &&
+              ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
+              ehdr.e_ident[EI_DATA] == ELFDATA2LSB && ehdr.e_type == ET_REL &&
+              ehdr.e_machine == EM_AARCH64) {
+            ::close(fd);
+            results[i].streamed = true;
+            results[i].fileSize = static_cast<uint64_t>(st.st_size);
+            results[i].osabi = ehdr.e_ident[EI_OSABI];
+            results[i].abiVersion = ehdr.e_ident[EI_ABIVERSION];
+            return;
+          }
+          ::close(fd);
+        }
+        auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
+                                             /*RequiresNullTerminator=*/false);
+        if (auto ec = mbOrErr.getError())
+          results[i].ec = ec;
+        else
+          results[i].mb = std::move(*mbOrErr);
+      });
+
+      for (size_t i = 0; i < pendingInputs.size(); ++i) {
+        StringRef path = pendingInputs[i];
+        ProbeResult &r = results[i];
+        if (r.streamed) {
+          StringRef savedPath = ctx.saver.save(path);
+          Log(ctx) << savedPath;
+          ctx.arg.dependencyFiles.insert(llvm::CachedHashString(savedPath));
+          LoadJob job{MemoryBufferRef(),
+                      savedPath,
+                      LoadJob::StreamedObj,
+                      inWholeArchive,
+                      inLib,
+                      ctx.arg.asNeeded,
+                      /*withLOption=*/false,
+                      r.osabi,
+                      r.abiVersion,
+                      nextGroupId,
+                      r.fileSize,
+                      {},
+                      {},
+                      {}};
+          loadJobs.push_back(std::move(job));
+          if (!isInGroup)
+            ++nextGroupId;
+          continue;
+        }
+        Log(ctx) << path;
+        ctx.arg.dependencyFiles.insert(llvm::CachedHashString(path));
+        if (r.ec) {
+          ErrAlways(ctx) << "cannot open " << path << ": " << r.ec.message();
+          continue;
+        }
+        MemoryBufferRef mbref = r.mb->getMemBufferRef();
+        ctx.memoryBuffers.push_back(std::move(r.mb));
+        LoadJob::Kind kind = LoadJob::Binary;
+        switch (identify_magic(mbref.getBuffer())) {
+        case file_magic::unknown:
+          readLinkerScript(ctx, mbref);
+          continue;
+        case file_magic::archive:
+          kind = LoadJob::Archive;
+          break;
+        case file_magic::elf_relocatable:
+          kind = LoadJob::Obj;
+          break;
+        case file_magic::bitcode:
+          kind = LoadJob::Bitcode;
+          break;
+        case file_magic::elf_shared_object:
+          if (ctx.arg.isStatic) {
+            Err(ctx) << "attempted static link of dynamic object " << path;
+            continue;
+          }
+          kind = LoadJob::Shared;
+          break;
+        default:
+          Err(ctx) << path << ": unknown file type";
+          continue;
+        }
+        loadJobs.push_back({mbref,
+                            path,
+                            kind,
+                            inWholeArchive,
+                            inLib,
+                            ctx.arg.asNeeded,
+                            /*withLOption=*/false,
+                            0,
+                            0,
+                            nextGroupId,
+                            0,
+                            {},
+                            {},
+                            {}});
+        if (!isInGroup)
+          ++nextGroupId;
+      }
+      pendingInputs.clear();
+      return;
+    }
+#endif
+    for (StringRef p : pendingInputs)
+      addFile(p, /*withLOption=*/false);
+    pendingInputs.clear();
+  };
+
   for (auto *arg : args) {
     switch (arg->getOption().getID()) {
     case OPT_library:
+      flushPendingInputs();
       addLibrary(arg->getValue());
       hasInput = true;
       break;
     case OPT_INPUT:
-      addFile(arg->getValue(), /*withLOption=*/false);
+      pendingInputs.push_back(arg->getValue());
       hasInput = true;
       break;
     case OPT_defsym: {
+      flushPendingInputs();
       readDefsym(ctx, MemoryBufferRef(arg->getValue(), "--defsym"));
       break;
     }
     case OPT_script:
     case OPT_default_script:
+      flushPendingInputs();
       if (std::optional<std::string> path =
               searchScript(ctx, arg->getValue())) {
         if (std::optional<MemoryBufferRef> mb = readFile(ctx, *path)) {
@@ -2269,36 +2498,45 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       ErrAlways(ctx) << "cannot find linker script " << arg->getValue();
       break;
     case OPT_as_needed:
+      flushPendingInputs();
       ctx.arg.asNeeded = true;
       break;
     case OPT_format:
+      flushPendingInputs();
       ctx.arg.formatBinary = isFormatBinary(ctx, arg->getValue());
       break;
     case OPT_no_as_needed:
+      flushPendingInputs();
       ctx.arg.asNeeded = false;
       break;
     case OPT_Bstatic:
     case OPT_omagic:
     case OPT_nmagic:
+      flushPendingInputs();
       ctx.arg.isStatic = true;
       break;
     case OPT_Bdynamic:
+      flushPendingInputs();
       if (!ctx.arg.relocatable)
         ctx.arg.isStatic = false;
       break;
     case OPT_whole_archive:
+      flushPendingInputs();
       inWholeArchive = true;
       break;
     case OPT_no_whole_archive:
+      flushPendingInputs();
       inWholeArchive = false;
       break;
     case OPT_just_symbols:
+      flushPendingInputs();
       if (std::optional<MemoryBufferRef> mb = readFile(ctx, arg->getValue())) {
         files.push_back(createObjFile(ctx, *mb));
         files.back()->justSymbols = true;
       }
       break;
     case OPT_in_implib:
+      flushPendingInputs();
       if (armCmseImpLib)
         ErrAlways(ctx) << "multiple CMSE import libraries not supported";
       else if (std::optional<MemoryBufferRef> mb =
@@ -2306,17 +2544,20 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
         armCmseImpLib = createObjFile(ctx, *mb);
       break;
     case OPT_start_group:
+      flushPendingInputs();
       if (isInGroup)
         ErrAlways(ctx) << "nested --start-group";
       isInGroup = true;
       break;
     case OPT_end_group:
+      flushPendingInputs();
       if (!isInGroup)
         ErrAlways(ctx) << "stray --end-group";
       isInGroup = false;
       ++nextGroupId;
       break;
     case OPT_start_lib:
+      flushPendingInputs();
       if (inLib)
         ErrAlways(ctx) << "nested --start-lib";
       if (isInGroup)
@@ -2325,6 +2566,7 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       isInGroup = true;
       break;
     case OPT_end_lib:
+      flushPendingInputs();
       if (!inLib)
         ErrAlways(ctx) << "stray --end-lib";
       inLib = false;
@@ -2332,9 +2574,11 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       ++nextGroupId;
       break;
     case OPT_push_state:
+      flushPendingInputs();
       stack.emplace_back(ctx.arg.asNeeded, ctx.arg.isStatic, inWholeArchive);
       break;
     case OPT_pop_state:
+      flushPendingInputs();
       if (stack.empty()) {
         ErrAlways(ctx) << "unbalanced --push-state/--pop-state";
         break;
@@ -2346,6 +2590,7 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
     }
   }
 
+  flushPendingInputs();
   if (defaultScript && !hasScript)
     readLinkerScript(ctx, *defaultScript);
   loadFiles();
@@ -2733,9 +2978,11 @@ static void findKeepUniqueSections(Ctx &ctx, opt::InputArgList &args) {
   for (InputFile *f : ctx.objectFiles) {
     auto *obj = cast<ObjFile<ELFT>>(f);
     ArrayRef<Symbol *> syms = obj->getSymbols();
-    if (obj->addrsigSec) {
+    if (obj->addrsigSec || obj->hasAddrsig) {
       ArrayRef<uint8_t> contents =
-          check(obj->getObj().getSectionContents(*obj->addrsigSec));
+          obj->isCompacted
+              ? obj->ownedAddrsig
+              : check(obj->getObj().getSectionContents(*obj->addrsigSec));
       const uint8_t *cur = contents.begin();
       while (cur != contents.end()) {
         unsigned size;
@@ -3368,12 +3615,18 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
   // like checking duplicate symbols.
   {
     llvm::TimeTraceScope timeScope("Initialize sections");
-    parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
-      cast<ObjFile<ELFT>>(file)->initSectionsAndLocalSyms();
-    });
+    if (llvm::any_of(ctx.objectFiles, [](ELFFileBase *file) {
+          return !cast<ObjFile<ELFT>>(file)->sectionsInitialized;
+        })) {
+      parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
+        cast<ObjFile<ELFT>>(file)->initSectionsAndLocalSyms();
+      });
+    }
     parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
       cast<ObjFile<ELFT>>(file)->postParse();
     });
+    if (!ctx.inDynDbgLink)
+      releaseStreamedPostParseArena();
   }
   parallelForEach(ctx.bitcodeFiles,
                   [](BitcodeFile *file) { file->postParse(); });
@@ -3575,6 +3828,13 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
 
   // Split SHF_MERGE and .eh_frame sections into pieces in preparation for garbage collection.
   splitSections<ELFT>(ctx);
+  for (ELFFileBase *f : ctx.objectFiles) {
+    auto *obj = cast<ObjFile<ELFT>>(f);
+    if (obj->isCompacted)
+      obj->releaseEhRelas();
+  }
+  if (!ctx.inDynDbgLink)
+    releaseStreamedEhRelaArena();
 
   // Garbage collection and removal of shared symbols from unused shared objects.
   markLive<ELFT>(ctx);

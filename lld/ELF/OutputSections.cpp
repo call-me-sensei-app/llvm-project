@@ -961,7 +961,93 @@ template void OutputSection::writeTo<ELF64LE>(Ctx &, uint8_t *,
 template void OutputSection::writeTo<ELF64BE>(Ctx &, uint8_t *,
                                               llvm::parallel::TaskGroup &);
 
+template <class ELFT>
+void elf::writeOutputSectionRange(Ctx &ctx, OutputSection &osec, uint8_t *buf,
+                                  uint64_t runStart, uint64_t runEnd,
+                                  ArrayRef<InputSection *> sections,
+                                  size_t begin, size_t end,
+                                  StreamedTextCache *textCache) {
+  std::array<uint8_t, 4> filler = osec.getFiller(ctx);
+  bool nonZeroFiller = read32(ctx, filler.data()) != 0;
+  size_t numSections = sections.size();
+
+  if (begin == 0 && nonZeroFiller) {
+    uint64_t leadLen = sections.empty() ? osec.size : sections[0]->outSecOff;
+    if (leadLen > 0)
+      fill(buf, std::min(leadLen, runEnd - runStart), filler);
+  }
+
+  for (size_t i = begin; i != end; ++i) {
+    InputSection *isec = sections[i];
+    uint8_t *dst = buf + (isec->outSecOff - runStart);
+    if (auto *s = dyn_cast<SyntheticSection>(isec))
+      s->writeTo(dst);
+    else if (isec->deferredText && isec->size > 0 && textCache) {
+      auto *obj = cast<ObjFile<ELFT>>(isec->file);
+      if (textCache->file != obj) {
+        size_t spanLen =
+            static_cast<size_t>(obj->textFileMaxEnd - obj->textFileMinOff);
+        textCache->buf.allocate(std::max<size_t>(spanLen, 128 * 1024));
+        if (!preadFileRange(obj->getName(), textCache->buf.data(), spanLen,
+                            obj->textFileMinOff))
+          Fatal(ctx) << "failed to read deferred section from " << obj;
+        textCache->file = obj;
+      }
+      uint64_t offInBuf = isec->getDeferredFileOffset() - obj->textFileMinOff;
+      isec->writeToWithData<ELFT>(
+          ctx, dst,
+          ArrayRef<uint8_t>(textCache->buf.data() + offInBuf, isec->size));
+    } else
+      isec->writeTo<ELFT>(ctx, dst);
+
+    if (ctx.arg.emachine == EM_ARM && !ctx.arg.isLE && ctx.arg.armBe8 &&
+        (osec.flags & SHF_EXECINSTR))
+      convertArmInstructionstoBE8(ctx, isec, dst);
+
+    if (nonZeroFiller) {
+      uint64_t gapStart = isec->outSecOff + isec->getSize();
+      uint64_t gapEnd =
+          (i + 1 == numSections) ? osec.size : sections[i + 1]->outSecOff;
+      if (gapEnd > gapStart) {
+        uint8_t *gStart = buf + (gapStart - runStart);
+        size_t gLen = gapEnd - gapStart;
+        if (isec->nopFiller) {
+          assert(ctx.target->nopInstrs);
+          nopInstrFill(ctx, gStart, gLen);
+        } else {
+          fill(gStart, gLen, filler);
+        }
+      }
+    }
+  }
+}
+
 template void OutputSection::maybeCompress<ELF32LE>(Ctx &);
 template void OutputSection::maybeCompress<ELF32BE>(Ctx &);
 template void OutputSection::maybeCompress<ELF64LE>(Ctx &);
 template void OutputSection::maybeCompress<ELF64BE>(Ctx &);
+
+template void elf::writeOutputSectionRange<ELF32LE>(Ctx &, OutputSection &,
+                                                    uint8_t *, uint64_t,
+                                                    uint64_t,
+                                                    ArrayRef<InputSection *>,
+                                                    size_t, size_t,
+                                                    StreamedTextCache *);
+template void elf::writeOutputSectionRange<ELF32BE>(Ctx &, OutputSection &,
+                                                    uint8_t *, uint64_t,
+                                                    uint64_t,
+                                                    ArrayRef<InputSection *>,
+                                                    size_t, size_t,
+                                                    StreamedTextCache *);
+template void elf::writeOutputSectionRange<ELF64LE>(Ctx &, OutputSection &,
+                                                    uint8_t *, uint64_t,
+                                                    uint64_t,
+                                                    ArrayRef<InputSection *>,
+                                                    size_t, size_t,
+                                                    StreamedTextCache *);
+template void elf::writeOutputSectionRange<ELF64BE>(Ctx &, OutputSection &,
+                                                    uint8_t *, uint64_t,
+                                                    uint64_t,
+                                                    ArrayRef<InputSection *>,
+                                                    size_t, size_t,
+                                                    StreamedTextCache *);

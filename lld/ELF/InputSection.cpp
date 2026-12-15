@@ -59,7 +59,7 @@ InputSectionBase::InputSectionBase(InputFile *file, StringRef name,
                                    Kind sectionKind)
     : SectionBase(sectionKind, file, name, type, flags, link, info, addralign,
                   entsize),
-      bss(0), decodedCrel(0), keepUnique(0), nopFiller(0),
+      bss(0), decodedCrel(0), keepUnique(0), nopFiller(0), deferredText(0),
       content_(data.data()), size(data.size()) {
   // In order to reduce memory allocation, we assume that mergeable and
   // .eh_frame sections are smaller than 4 GiB.
@@ -144,6 +144,16 @@ RelsOrRelas<ELFT> InputSectionBase::relsOrRelas(bool supportsCrel) const {
     return {};
   RelsOrRelas<ELFT> ret;
   auto *f = cast<ObjFile<ELFT>>(file);
+  if (f->isCompacted) {
+    assert(relSecIdx > 0 && relSecIdx <= f->compactRelas.size());
+    const auto &span = f->compactRelas[relSecIdx - 1];
+    const uint8_t *base =
+        span.isEh ? f->ownedEhRelaPtr : f->ownedRelasPtr;
+    ret.relas = {ArrayRef(
+        reinterpret_cast<const typename ELFT::Rela *>(base + span.byteOff),
+        span.count)};
+    return ret;
+  }
   typename ELFT::Shdr shdr = f->template getELFShdrs<ELFT>()[relSecIdx];
   if (shdr.sh_type == SHT_CREL) {
     // Return an iterator if supported by caller.
@@ -1349,8 +1359,25 @@ template <class ELFT> void InputSection::writeTo(Ctx &ctx, uint8_t *buf) {
 
   // Copy section contents from source object file to output file
   // and then apply relocations.
+  if (deferredText) {
+    if (size > 0 &&
+        !preadFileRange(file->getName(), buf, size, getDeferredFileOffset()))
+      Fatal(ctx) << "failed to read deferred section from " << file;
+    relocate<ELFT>(ctx, buf, buf + size);
+    return;
+  }
   memcpy(buf, content().data(), content().size());
   relocate<ELFT>(ctx, buf, buf + content().size());
+}
+
+template <class ELFT>
+void InputSection::writeToWithData(Ctx &ctx, uint8_t *buf,
+                                   ArrayRef<uint8_t> srcData) {
+  if (LLVM_UNLIKELY(type == SHT_NOBITS))
+    return;
+  if (!srcData.empty())
+    memcpy(buf, srcData.data(), srcData.size());
+  relocate<ELFT>(ctx, buf, buf + size);
 }
 
 void InputSection::replace(InputSection *other) {
@@ -1393,6 +1420,8 @@ template <class ELFT> void EhInputSection::split() {
   ArrayRef<uint8_t> d = content();
   const char *msg = nullptr;
   unsigned relI = 0;
+  if (!rels.empty())
+    fdes.reserve(rels.size());
   while (!d.empty()) {
     if (d.size() < 4) {
       msg = "CIE/FDE too small";
@@ -1589,6 +1618,14 @@ template void InputSection::writeTo<ELF32LE>(Ctx &, uint8_t *);
 template void InputSection::writeTo<ELF32BE>(Ctx &, uint8_t *);
 template void InputSection::writeTo<ELF64LE>(Ctx &, uint8_t *);
 template void InputSection::writeTo<ELF64BE>(Ctx &, uint8_t *);
+template void InputSection::writeToWithData<ELF32LE>(Ctx &, uint8_t *,
+                                                     ArrayRef<uint8_t>);
+template void InputSection::writeToWithData<ELF32BE>(Ctx &, uint8_t *,
+                                                     ArrayRef<uint8_t>);
+template void InputSection::writeToWithData<ELF64LE>(Ctx &, uint8_t *,
+                                                     ArrayRef<uint8_t>);
+template void InputSection::writeToWithData<ELF64BE>(Ctx &, uint8_t *,
+                                                     ArrayRef<uint8_t>);
 
 template RelsOrRelas<ELF32LE>
 InputSectionBase::relsOrRelas<ELF32LE>(bool) const;

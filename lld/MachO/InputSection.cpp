@@ -226,7 +226,27 @@ void ConcatInputSection::writeTo(uint8_t *buf) {
   if (getFileSize() == 0)
     return;
 
-  memcpy(buf, data.data(), data.size());
+  if (hasDeferredText && data.data() == nullptr) {
+    auto *obj = cast<ObjFile>(getFile());
+    if (!preadFileRange(obj->getName(), buf, data.size(),
+                        uint64_t(obj->textFileOff) + textSubsecOff))
+      fatal("failed to read deferred section from " + toString(obj));
+    writeToWithData(buf, {});
+    return;
+  }
+
+  writeToWithData(buf, data);
+}
+
+void ConcatInputSection::writeToWithData(uint8_t *buf,
+                                         ArrayRef<uint8_t> srcData) {
+  assert(!shouldOmitFromOutput());
+
+  if (getFileSize() == 0)
+    return;
+
+  if (!srcData.empty())
+    memcpy(buf, srcData.data(), srcData.size());
 
   for (size_t i = 0; i < relocs.size(); i++) {
     const Relocation &r = relocs[i];

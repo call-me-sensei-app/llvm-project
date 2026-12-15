@@ -38,8 +38,11 @@
 #include "Symbols.h"
 
 #include "lld/Common/ErrorHandler.h"
+#include "lld/Common/MmapBuffer.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/BinaryFormat/MachO.h"
+#include "llvm/Support/Allocator.h"
 #include "llvm/Support/LEB128.h"
 #include <optional>
 
@@ -83,7 +86,7 @@ struct ExportInfo {
 } // namespace
 
 struct macho::TrieNode {
-  std::vector<Edge> edges;
+  SmallVector<Edge, 0> edges;
   std::optional<ExportInfo> info;
   // Estimated offset from the start of the serialized trie to the current node.
   // This will converge to the true offset when updateOffset() is run to a
@@ -189,16 +192,7 @@ void TrieNode::writeTo(uint8_t *buf) const {
   }
 }
 
-TrieBuilder::~TrieBuilder() {
-  for (TrieNode *node : nodes)
-    delete node;
-}
-
-TrieNode *TrieBuilder::makeNode() {
-  auto *node = new TrieNode();
-  nodes.emplace_back(node);
-  return node;
-}
+TrieBuilder::~TrieBuilder() = default;
 
 // Like operator[], but returns -1 when pos is past the end of the name. -1
 // sorts below every byte, so "_foo" sorts before "_foobar".
@@ -209,99 +203,122 @@ static int charAt(const Symbol *sym, size_t pos) {
   return static_cast<unsigned char>(str[pos]);
 }
 
-// Build the trie by performing a three-way radix quicksort: We start by sorting
-// the strings by their first characters, then sort the strings with the same
-// first characters by their second characters, and so on recursively. Each
-// time the prefixes diverge, we add a node to the trie.
-//
-// node:    The most recently created node along this path in the trie (i.e.
-//          the furthest from the root.)
-// lastPos: The prefix length of the most recently created node, i.e. the number
-//          of characters along its path from the root.
-// pos:     The string index we are currently sorting on. Note that each symbol
-//          S contained in vec has the same prefix S[0...pos).
-void TrieBuilder::sortAndBuild(MutableArrayRef<const Symbol *> vec,
-                               TrieNode *node, size_t lastPos, size_t pos) {
-tailcall:
-  if (vec.empty())
-    return;
+namespace {
+struct TrieBuildContext {
+  uint64_t imageBase;
+  llvm::BumpPtrAllocatorImpl<lld::MmapSlabAllocator, 65536> nodeAlloc;
+  std::vector<TrieNode *> nodes;
 
-  // Create singletons in one go instead of doing a tail call per character.
-  if (vec.size() == 1) {
-    const Symbol *sym = vec.front();
-    StringRef suffix = sym->getName().drop_front(lastPos);
-    if (!suffix.empty()) {
-      TrieNode *newNode = makeNode();
-      node->edges.emplace_back(suffix, newNode);
-      node = newNode;
-    }
-    node->info = ExportInfo(*sym, imageBase);
-    return;
+  ~TrieBuildContext() {
+    for (TrieNode *node : nodes)
+      node->~TrieNode();
   }
 
-  // Partition items so that items in [0, i) are less than the pivot,
-  // [i, j) are the same as the pivot, and [j, vec.size()) are greater than
-  // the pivot.
-  const Symbol *pivotSymbol = vec[vec.size() / 2];
-  int pivot = charAt(pivotSymbol, pos);
-  size_t i = 0;
-  size_t j = vec.size();
-  for (size_t k = 0; k < j;) {
-    int c = charAt(vec[k], pos);
-    if (c < pivot)
-      std::swap(vec[i++], vec[k++]);
-    else if (c > pivot)
-      std::swap(vec[--j], vec[k]);
-    else
-      k++;
+  TrieNode *makeNode() {
+    auto *node = new (nodeAlloc.Allocate<TrieNode>()) TrieNode();
+    nodes.emplace_back(node);
+    return node;
   }
 
-  bool isTerminal = pivot == -1;
-  bool prefixesDiverge = i != 0 || j != vec.size();
-  if (lastPos != pos && (isTerminal || prefixesDiverge)) {
-    TrieNode *newNode = makeNode();
-    node->edges.emplace_back(pivotSymbol->getName().slice(lastPos, pos),
-                             newNode);
-    node = newNode;
-    lastPos = pos;
-  }
+  // Build the trie by performing a three-way radix quicksort: We start by
+  // sorting the strings by their first characters, then sort the strings with
+  // the same first characters by their second characters, and so on
+  // recursively. Each time the prefixes diverge, we add a node to the trie.
+  //
+  // node:    The most recently created node along this path in the trie (i.e.
+  //          the furthest from the root.)
+  // lastPos: The prefix length of the most recently created node, i.e. the
+  //          number of characters along its path from the root.
+  // pos:     The string index we are currently sorting on. Note that each
+  //          symbol S contained in vec has the same prefix S[0...pos).
+  void sortAndBuild(MutableArrayRef<const Symbol *> vec, TrieNode *node,
+                    size_t lastPos, size_t pos) {
+  tailcall:
+    if (vec.empty())
+      return;
 
-  sortAndBuild(vec.slice(0, i), node, lastPos, pos);
-  sortAndBuild(vec.slice(j), node, lastPos, pos);
-
-  if (isTerminal) {
-    assert(j - i == 1); // no duplicate symbols
-    node->info = ExportInfo(*pivotSymbol, imageBase);
-  } else {
-    // This is the tail-call-optimized version of the following:
-    // sortAndBuild(vec.slice(i, j - i), node, lastPos, pos + 1);
-    vec = vec.slice(i, j - i);
-    ++pos;
-    // Skip the rest of a common prefix instead of doing a tail call per
-    // character.
-    if (vec.size() > 1) {
-      StringRef firstName = vec.front()->getName();
-      size_t commonEnd = firstName.size();
-      for (const Symbol *sym : vec.drop_front()) {
-        StringRef name = sym->getName();
-        commonEnd = std::min(commonEnd, name.size());
-        size_t commonPos = pos;
-        while (commonPos < commonEnd && firstName[commonPos] == name[commonPos])
-          ++commonPos;
-        commonEnd = commonPos;
+    // Create singletons in one go instead of doing a tail call per character.
+    if (vec.size() == 1) {
+      const Symbol *sym = vec.front();
+      StringRef suffix = sym->getName().drop_front(lastPos);
+      if (!suffix.empty()) {
+        TrieNode *newNode = makeNode();
+        node->edges.emplace_back(suffix, newNode);
+        node = newNode;
       }
-      pos = commonEnd;
+      node->info = ExportInfo(*sym, imageBase);
+      return;
     }
-    goto tailcall;
+
+    // Partition items so that items in [0, i) are less than the pivot,
+    // [i, j) are the same as the pivot, and [j, vec.size()) are greater than
+    // the pivot.
+    const Symbol *pivotSymbol = vec[vec.size() / 2];
+    int pivot = charAt(pivotSymbol, pos);
+    size_t i = 0;
+    size_t j = vec.size();
+    for (size_t k = 0; k < j;) {
+      int c = charAt(vec[k], pos);
+      if (c < pivot)
+        std::swap(vec[i++], vec[k++]);
+      else if (c > pivot)
+        std::swap(vec[--j], vec[k]);
+      else
+        k++;
+    }
+
+    bool isTerminal = pivot == -1;
+    bool prefixesDiverge = i != 0 || j != vec.size();
+    if (lastPos != pos && (isTerminal || prefixesDiverge)) {
+      TrieNode *newNode = makeNode();
+      node->edges.emplace_back(pivotSymbol->getName().slice(lastPos, pos),
+                               newNode);
+      node = newNode;
+      lastPos = pos;
+    }
+
+    sortAndBuild(vec.slice(0, i), node, lastPos, pos);
+    sortAndBuild(vec.slice(j), node, lastPos, pos);
+
+    if (isTerminal) {
+      assert(j - i == 1); // no duplicate symbols
+      node->info = ExportInfo(*pivotSymbol, imageBase);
+    } else {
+      // This is the tail-call-optimized version of the following:
+      // sortAndBuild(vec.slice(i, j - i), node, lastPos, pos + 1);
+      vec = vec.slice(i, j - i);
+      ++pos;
+      // Skip the rest of a common prefix instead of doing a tail call per
+      // character.
+      if (vec.size() > 1) {
+        StringRef firstName = vec.front()->getName();
+        size_t commonEnd = firstName.size();
+        for (const Symbol *sym : vec.drop_front()) {
+          StringRef name = sym->getName();
+          commonEnd = std::min(commonEnd, name.size());
+          size_t commonPos = pos;
+          while (commonPos < commonEnd &&
+                 firstName[commonPos] == name[commonPos])
+            ++commonPos;
+          commonEnd = commonPos;
+        }
+        pos = commonEnd;
+      }
+      goto tailcall;
+    }
   }
-}
+};
+} // namespace
 
 size_t TrieBuilder::build() {
   if (exported.empty())
     return 0;
 
-  TrieNode *root = makeNode();
-  sortAndBuild(exported, root, 0, 0);
+  TrieBuildContext ctx{imageBase, {}, {}};
+  ctx.nodes.reserve(exported.size() * 2);
+  TrieNode *root = ctx.makeNode();
+  ctx.sortAndBuild(exported, root, 0, 0);
+  std::vector<const Symbol *>().swap(exported);
 
   // Assign each node in the vector an offset in the trie stream, iterating
   // until all uleb128 sizes have stabilized.
@@ -310,16 +327,29 @@ size_t TrieBuilder::build() {
   do {
     offset = 0;
     more = false;
-    for (TrieNode *node : nodes)
+    for (TrieNode *node : ctx.nodes)
       more |= node->updateOffset(offset);
   } while (more);
+
+  // Serialize immediately so the arena-allocated TrieNodes and edge vectors
+  // can be freed right away before subsequent LinkEdit sections allocate.
+  serialized.resize(offset);
+  for (const TrieNode *node : ctx.nodes)
+    node->writeTo(serialized.data());
 
   return offset;
 }
 
 void TrieBuilder::writeTo(uint8_t *buf) const {
-  for (TrieNode *node : nodes)
-    node->writeTo(buf);
+  if (!serialized.empty())
+    memcpy(buf, serialized.data(), serialized.size());
+}
+
+void TrieBuilder::writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const {
+  if (len == 0 || off >= serialized.size())
+    return;
+  size_t n = std::min<uint64_t>(len, serialized.size() - off);
+  memcpy(buf, serialized.data() + off, n);
 }
 
 namespace {

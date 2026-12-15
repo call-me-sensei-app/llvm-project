@@ -56,11 +56,16 @@ public:
 
   SmallVector<EhInputSection *, 0> sections;
   size_t numFdes = 0;
+  size_t ciesEnd = 0;
   SmallVector<size_t, 0> firstFdes;
   // FDE pointer encoding of each output CIE, keyed by its output offset.
   llvm::DenseMap<uint32_t, uint8_t> fdeEncodings;
+  // Merged PC ranges for head FDEs that absorbed adjacent identical leaf FDEs.
+  llvm::DenseMap<const EhSectionPiece *, uint32_t> mergedPcRanges;
+  bool hasCompacted = false;
 
   void iterateFDEWithLSDA(llvm::function_ref<void(InputSection &)> fn);
+  bool compactLeafFdes();
 
 private:
   Defined *isFdeLive(EhSectionPiece &piece, ArrayRef<Relocation> rels);
@@ -393,15 +398,21 @@ class StringTableSection final : public SyntheticSection {
 public:
   StringTableSection(Ctx &, StringRef name, bool dynamic);
   unsigned addString(StringRef s, bool hashIt = true);
+  void reserve(size_t n) { strings.reserve(n); }
   void writeTo(uint8_t *buf) override;
   size_t getSize() const override { return size; }
   bool isDynamic() const { return dynamic; }
+  ArrayRef<StringRef> getStrings() const { return strings; }
+  uint32_t getCachedMapX() const { return cachedMapX; }
+  uint32_t getCachedMapD() const { return cachedMapD; }
 
 private:
   const bool dynamic;
 
   llvm::DenseMap<llvm::CachedHashStringRef, unsigned> stringMap;
   SmallVector<StringRef, 0> strings;
+  uint32_t cachedMapX = 0;
+  uint32_t cachedMapD = 0;
 };
 
 class DynamicReloc {
@@ -646,11 +657,18 @@ public:
   void finalizeContents() override;
   size_t getSize() const override { return getNumSymbols() * entsize; }
   void addSymbol(Symbol *sym);
+  void reserve(size_t n) {
+    symbols.reserve(n);
+    strTabSec.reserve(n);
+  }
   void maybeAddSttFile();
   void markGlobalPart() { firstGlobalIdx = symbols.size(); }
   size_t getNumSymbols() const { return symbols.size() + 1; }
   size_t getSymbolIndex(const Symbol &sym);
   ArrayRef<SymbolTableEntry> getSymbols() const { return symbols; }
+  virtual bool writeEntryRange(uint8_t *buf, size_t begin, size_t end) {
+    return false;
+  }
 
 protected:
   void sortSymTabSymbols();
@@ -680,6 +698,7 @@ class SymbolTableSection final : public SymbolTableBaseSection {
 public:
   SymbolTableSection(Ctx &, StringTableSection &strTabSec);
   void writeTo(uint8_t *buf) override;
+  bool writeEntryRange(uint8_t *buf, size_t begin, size_t end) override;
 };
 
 class SymtabShndxSection final : public SyntheticSection {

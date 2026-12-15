@@ -183,6 +183,12 @@ public:
   LLVM_PREFERRED_TYPE(bool)
   uint8_t nopFiller : 1;
 
+  // True when an executable section's raw bytes are streamed on demand from
+  // its ObjFile rather than kept resident in memory (content_ holds the file
+  // offset in that case).
+  LLVM_PREFERRED_TYPE(bool)
+  uint8_t deferredText : 1;
+
   mutable bool compressed = false;
 
   // Input sections are part of an output section. Special sections
@@ -221,6 +227,14 @@ public:
 
   ArrayRef<uint8_t> content() const {
     return ArrayRef<uint8_t>(content_, size);
+  }
+  uint64_t getDeferredFileOffset() const {
+    assert(deferredText);
+    return reinterpret_cast<uintptr_t>(content_);
+  }
+  void setDeferredFileOffset(uint64_t off) {
+    content_ = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(off));
+    deferredText = 1;
   }
   ArrayRef<uint8_t> contentMaybeDecompress() const {
     if (compressed)
@@ -435,6 +449,8 @@ public:
   // Write this section to a mmap'ed file, assuming Buf is pointing to
   // beginning of the output section.
   template <class ELFT> void writeTo(Ctx &, uint8_t *buf);
+  template <class ELFT>
+  void writeToWithData(Ctx &, uint8_t *buf, ArrayRef<uint8_t> srcData);
 
   OutputSection *getParent() const {
     return reinterpret_cast<OutputSection *>(parent);

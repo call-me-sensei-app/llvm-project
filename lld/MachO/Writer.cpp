@@ -25,10 +25,12 @@
 
 #include "lld/Common/Arrays.h"
 #include "lld/Common/CommonLinkerContext.h"
+#include "lld/Common/MmapBuffer.h"
 #include "lld/Common/Parallel.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/TimeProfiler.h"
@@ -36,6 +38,11 @@
 #include "llvm/Support/xxhash.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#if !_WIN32
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::MachO;
@@ -65,6 +72,7 @@ public:
   void buildFixupChains();
   void writeUuid();
   void writeCodeSignature();
+  bool writeOutputStreaming();
   void writeOutputFile();
 
   template <class LP> void run();
@@ -548,24 +556,27 @@ public:
     uuidBuf = c->uuid;
   }
 
-  void writeUuid(uint64_t digest) const {
+  static void formatUuid(uint64_t digest, uint8_t out[16]) {
     // xxhash only gives us 8 bytes, so put some fixed data in the other half.
     static_assert(sizeof(uuid_command::uuid) == 16, "unexpected uuid size");
-    memcpy(uuidBuf, "LLD\xa1UU1D", 8);
-    memcpy(uuidBuf + 8, &digest, 8);
+    memcpy(out, "LLD\xa1UU1D", 8);
+    memcpy(out + 8, &digest, 8);
 
     // RFC 4122 conformance. We need to fix 4 bits in byte 6 and 2 bits in
     // byte 8. Byte 6 is already fine due to the fixed data we put in. We don't
     // want to lose bits of the digest in byte 8, so swap that with a byte of
     // fixed data that happens to have the right bits set.
-    std::swap(uuidBuf[3], uuidBuf[8]);
+    std::swap(out[3], out[8]);
 
     // Claim that this is an MD5-based hash. It isn't, but this signals that
     // this is not a time-based and not a random hash. MD5 seems like the least
     // bad lie we can put here.
-    assert((uuidBuf[6] & 0xf0) == 0x30 && "See RFC 4122 Sections 4.2.2, 4.1.3");
-    assert((uuidBuf[8] & 0xc0) == 0x80 && "See RFC 4122 Section 4.2.2");
+    assert((out[6] & 0xf0) == 0x30 && "See RFC 4122 Sections 4.2.2, 4.1.3");
+    assert((out[8] & 0xc0) == 0x80 && "See RFC 4122 Section 4.2.2");
   }
+
+  void writeUuid(uint64_t digest) const { formatUuid(digest, uuidBuf); }
+  uint8_t *getUuidBuf() const { return uuidBuf; }
 
   mutable uint8_t *uuidBuf;
 };
@@ -1345,6 +1356,8 @@ void Writer::applyOptimizationHints() {
   });
 }
 
+static constexpr uint64_t kUuidChunkSize = 256 * 1024;
+
 // In order to utilize multiple cores, we first split the buffer into chunks,
 // compute a hash for each chunk, and then compute a hash value of the hash
 // values.
@@ -1352,7 +1365,7 @@ void Writer::writeUuid() {
   TimeTraceScope timeScope("Computing UUID");
 
   ArrayRef<uint8_t> data{buffer->getBufferStart(), buffer->getBufferEnd()};
-  std::vector<ArrayRef<uint8_t>> chunks = split(data, 1024 * 1024);
+  std::vector<ArrayRef<uint8_t>> chunks = split(data, kUuidChunkSize);
 
   // Leave one slot for filename
   std::vector<uint64_t> hashes(chunks.size() + 1);
@@ -1423,12 +1436,479 @@ void Writer::writeCodeSignature() {
   }
 }
 
+namespace {
+thread_local const uint8_t *tlsOutputBuf = nullptr;
+thread_local uint64_t tlsOutputFileOff = 0;
+} // namespace
+
+OutputBufferState macho::swapThreadLocalOutputBuffer(OutputBufferState next) {
+  OutputBufferState prev{tlsOutputBuf, tlsOutputFileOff};
+  tlsOutputBuf = next.buf;
+  tlsOutputFileOff = next.fileOff;
+  return prev;
+}
+
+uint64_t macho::getOutputFileOffset(const void *loc) {
+  const auto *p = reinterpret_cast<const uint8_t *>(loc);
+  if (tlsOutputBuf)
+    return tlsOutputFileOff + static_cast<uint64_t>(p - tlsOutputBuf);
+  return static_cast<uint64_t>(p - in.bufferStart);
+}
+
+#if !_WIN32
+static bool pwriteFull(int fd, const uint8_t *buf, size_t len, uint64_t off) {
+  size_t written = 0;
+  while (written < len) {
+    ssize_t n = ::pwrite(fd, buf + written, len - written,
+                         static_cast<off_t>(off + written));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (n == 0)
+      return false;
+    written += static_cast<size_t>(n);
+  }
+  return true;
+}
+#endif
+
+bool Writer::writeOutputStreaming() {
+#if _WIN32
+  return false;
+#else
+  constexpr uint64_t kChunkSize = kUuidChunkSize; // 256 KiB
+  if (fileOff < 64 * 1024 || config->outputFile.empty() ||
+      config->outputFile == "-" || in.header->getFileSize() > kChunkSize)
+    return false;
+
+  // Ensure fixup pages never straddle chunk boundaries.
+  const uint64_t pageSize = target->getPageSize();
+  if (kChunkSize % pageSize != 0 ||
+      kChunkSize % CodeSignatureSection::blockSize != 0)
+    return false;
+
+  fs::file_status st;
+  fs::status(config->outputFile, st);
+  if (st.type() != fs::file_type::regular_file &&
+      st.type() != fs::file_type::file_not_found)
+    return false;
+
+  unsigned mode = fs::all_read | fs::all_write | fs::all_exe;
+  Expected<fs::TempFile> tempOrErr =
+      fs::TempFile::create(config->outputFile + ".tmp%%%%%%%", mode);
+  if (!tempOrErr)
+    fatal("failed to open " + config->outputFile + ": " +
+          llvm::toString(tempOrErr.takeError()));
+  fs::TempFile temp = std::move(*tempOrErr);
+
+  if (::ftruncate(temp.FD, static_cast<off_t>(fileOff)) != 0) {
+    std::error_code ec(errno, std::generic_category());
+    consumeError(temp.discard());
+    fatal("failed to resize " + config->outputFile + ": " + ec.message());
+  }
+
+  const size_t numChunks =
+      static_cast<size_t>((fileOff + kChunkSize - 1) / kChunkSize);
+
+  // Gather all non-empty output sections with file backing, sorted by fileOff.
+  struct OutputSecSpan {
+    const OutputSection *osec;
+    uint64_t start;
+    uint64_t end;
+    int preRenderedIdx;
+  };
+  std::vector<OutputSecSpan> osecSpans;
+  for (const OutputSegment *seg : outputSegments) {
+    for (const OutputSection *osec : seg->getSections()) {
+      if (!osec->isNeeded())
+        continue;
+      uint64_t sz = osec->getFileSize();
+      if (sz == 0)
+        continue;
+      osecSpans.push_back({osec, osec->fileOff, osec->fileOff + sz, -1});
+    }
+  }
+  llvm::sort(osecSpans, [](const OutputSecSpan &a, const OutputSecSpan &b) {
+    return a.start < b.start;
+  });
+
+  // Pre-render only non-Concat output sections that straddle a chunk boundary
+  // and do not implement writeSlice() (typically 0-2 small synthetic sections).
+  std::vector<std::vector<uint8_t>> preRendered;
+  for (OutputSecSpan &span : osecSpans) {
+    if (isa<ConcatOutputSection>(span.osec))
+      continue;
+    uint64_t firstChunk = span.start / kChunkSize;
+    uint64_t lastChunk = (span.end - 1) / kChunkSize;
+    if (firstChunk == lastChunk || span.osec->supportsWriteSlice())
+      continue;
+    span.preRenderedIdx = static_cast<int>(preRendered.size());
+    preRendered.emplace_back(static_cast<size_t>(span.end - span.start), 0);
+    ScopedOutputBuffer scope(preRendered.back().data(), span.start);
+    span.osec->writeTo(preRendered.back().data());
+  }
+
+  // Collect ARM64 linker optimization hints in parallel and bucket by chunk.
+  std::vector<SmallVector<ResolvedLOH, 0>> chunkLohs;
+  DenseMap<const ConcatInputSection *, SmallVector<ResolvedLOH, 4>>
+      straddleLohs;
+  if (is_contained({AK_arm64, AK_arm64e, AK_arm64_32}, config->arch()) &&
+      !config->ignoreOptimizationHints) {
+    TimeTraceScope lohScope("Collect linker optimization hints");
+    SmallVector<const ObjFile *, 0> objFiles;
+    objFiles.reserve(inputFiles.size());
+    for (const InputFile *f : inputFiles)
+      if (const auto *obj = dyn_cast<ObjFile>(f))
+        if (!obj->getOptimizationHints().empty())
+          objFiles.push_back(obj);
+    if (!objFiles.empty()) {
+      std::vector<SmallVector<ResolvedLOH, 0>> perFileLohs(objFiles.size());
+      parallelFor(0, objFiles.size(), [&](size_t i) {
+        collectOptimizationHints(*objFiles[i], perFileLohs[i]);
+      });
+      chunkLohs.resize(numChunks);
+      for (const auto &list : perFileLohs) {
+        for (const ResolvedLOH &h : list) {
+          uint64_t isecStart = h.isec->parent->fileOff + h.isec->outSecOff;
+          uint64_t isecEnd = isecStart + h.isec->getFileSize();
+          if (isecEnd == isecStart)
+            continue;
+          size_t c0 = static_cast<size_t>(isecStart / kChunkSize);
+          size_t c1 = static_cast<size_t>((isecEnd - 1) / kChunkSize);
+          if (c0 == c1)
+            chunkLohs[c0].push_back(h);
+          else
+            straddleLohs[h.isec].push_back(h);
+        }
+      }
+    }
+  }
+
+  const bool hasFixups =
+      config->emitChainedFixups && !in.chainedFixups->getLocations().empty();
+  ArrayRef<Location> fixupLocs =
+      hasFixups ? ArrayRef<Location>(in.chainedFixups->getLocations())
+                : ArrayRef<Location>();
+
+  const bool genUuid = config->generateUuid && uuidCommand != nullptr;
+  const bool hasCodeSig = codeSignatureSection != nullptr;
+  const uint64_t codeSigFileOff =
+      hasCodeSig ? codeSignatureSection->fileOff : fileOff;
+
+  std::vector<uint64_t> uuidHashes(genUuid ? numChunks + 1 : 0);
+  std::vector<uint8_t> codeSigHashes(
+      hasCodeSig
+          ? static_cast<size_t>(codeSignatureSection->getBlockCount()) *
+                CodeSignatureSection::hashSize
+          : 0);
+
+  uint64_t uuidFileOff = 0;
+  struct SavedUuidBlock {
+    size_t blockIdx;
+    uint64_t blockFileOff;
+    size_t blockLen;
+    std::array<uint8_t, CodeSignatureSection::blockSize> data;
+  };
+  SmallVector<SavedUuidBlock, 2> savedUuidBlocks;
+
+  std::atomic<bool> ioFailed{false};
+
+  struct WorkerTextCache {
+    const ObjFile *obj = nullptr;
+    MmapRegion buf;
+  };
+
+  auto writeConcatRange = [&](ArrayRef<ConcatInputSection *> inputs,
+                              uint64_t osecFileOff, uint8_t *chunkBuf,
+                              uint64_t chunkStart, uint64_t chunkEnd,
+                              WorkerTextCache &textCache) {
+    if (inputs.empty())
+      return;
+    uint64_t sliceStart = chunkStart > osecFileOff ? chunkStart - osecFileOff : 0;
+    uint64_t sliceEnd = chunkEnd - osecFileOff;
+    // inputs are sorted by outSecOff; find first input that could overlap.
+    auto it = llvm::lower_bound(
+        inputs, sliceStart,
+        [](const ConcatInputSection *isec, uint64_t off) {
+          return isec->outSecOff + isec->getFileSize() <= off;
+        });
+    auto writeOne = [&](ConcatInputSection *isec, uint8_t *dst) {
+      if (isec->hasDeferredText && isec->data.data() == nullptr &&
+          !isec->data.empty()) {
+        const auto *obj = cast<ObjFile>(isec->getFile());
+        if (textCache.obj != obj) {
+          textCache.buf.allocate(
+              std::max<size_t>(obj->textFileSize, 128 * 1024));
+          if (!preadFileRange(obj->getName(), textCache.buf.data(),
+                              obj->textFileSize, obj->textFileOff)) {
+            ioFailed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          textCache.obj = obj;
+        }
+        isec->writeToWithData(
+            dst, ArrayRef<uint8_t>(textCache.buf.data() + isec->textSubsecOff,
+                                   isec->data.size()));
+      } else {
+        isec->writeTo(dst);
+      }
+    };
+    SmallVector<uint8_t, 0> straddleBuf;
+    for (; it != inputs.end(); ++it) {
+      ConcatInputSection *isec = *it;
+      if (isec->outSecOff >= sliceEnd)
+        break;
+      uint64_t sz = isec->getFileSize();
+      if (sz == 0)
+        continue;
+      uint64_t isecStart = osecFileOff + isec->outSecOff;
+      uint64_t isecEnd = isecStart + sz;
+      if (isecEnd <= chunkStart)
+        continue;
+      if (isecStart >= chunkStart && isecEnd <= chunkEnd) {
+        ScopedOutputBuffer scope(chunkBuf, chunkStart);
+        writeOne(isec, chunkBuf + (isecStart - chunkStart));
+      } else {
+        straddleBuf.assign(static_cast<size_t>(sz), 0);
+        {
+          ScopedOutputBuffer scope(straddleBuf.data(), isecStart);
+          writeOne(isec, straddleBuf.data());
+        }
+        auto lohIt = straddleLohs.find(isec);
+        if (lohIt != straddleLohs.end())
+          applyResolvedOptimizationHints(straddleBuf.data(), isec,
+                                         lohIt->second);
+        uint64_t copyStart = std::max(isecStart, chunkStart);
+        uint64_t copyEnd = std::min(isecEnd, chunkEnd);
+        memcpy(chunkBuf + (copyStart - chunkStart),
+               straddleBuf.data() + (copyStart - isecStart),
+               static_cast<size_t>(copyEnd - copyStart));
+      }
+    }
+  };
+
+  auto applyFixupsInChunk = [&](uint8_t *chunkBuf, uint64_t chunkStart,
+                                uint64_t chunkEnd) {
+    if (!hasFixups)
+      return;
+    auto locFileOff = [](const Location &l) -> uint64_t {
+      return l.isec->parent->parent->fileOff + l.offset;
+    };
+    auto it = llvm::lower_bound(
+        fixupLocs, chunkStart,
+        [&](const Location &l, uint64_t off) { return locFileOff(l) < off; });
+    size_t idx = static_cast<size_t>(it - fixupLocs.begin());
+    size_t count = fixupLocs.size();
+    while (idx < count) {
+      uint64_t firstOff = locFileOff(fixupLocs[idx]);
+      if (firstOff >= chunkEnd)
+        break;
+      const OutputSegment *oseg = fixupLocs[idx].isec->parent->parent;
+      uint64_t pageIdx = fixupLocs[idx].offset / pageSize;
+      ++idx;
+      while (idx < count && fixupLocs[idx].isec->parent->parent == oseg &&
+             (fixupLocs[idx].offset / pageSize) == pageIdx) {
+        uint64_t offset = fixupLocs[idx].offset - fixupLocs[idx - 1].offset;
+        if (offset < target->wordSize) {
+          error(fixupLocs[idx].isec->getSegName() + "," +
+                fixupLocs[idx].isec->getName() + ", offset " +
+                Twine(fixupLocs[idx].offset -
+                      fixupLocs[idx].isec->parent->getSegmentOffset()) +
+                ": fixups overlap");
+          return;
+        }
+        uint64_t prevFileOff = oseg->fileOff + fixupLocs[idx - 1].offset;
+        assert(prevFileOff >= chunkStart &&
+               prevFileOff + target->wordSize <= chunkEnd);
+        uint8_t *prev = chunkBuf + (prevFileOff - chunkStart);
+        if (config->arch() == AK_arm64e) {
+          auto *entry =
+              reinterpret_cast<dyld_chained_ptr_arm64e_auth_bind *>(prev);
+          entry->next = offset / ChainedFixupsSection::chainStride();
+        } else {
+          dyld_chained_ptr_64_bind entry;
+          memcpy(&entry, prev, sizeof(entry));
+          entry.next = offset / ChainedFixupsSection::chainStride();
+          memcpy(prev, &entry, sizeof(entry));
+        }
+        ++idx;
+      }
+    }
+  };
+
+  auto processChunk = [&](size_t c, uint8_t *chunkBuf,
+                          WorkerTextCache &textCache) {
+    uint64_t chunkStart = static_cast<uint64_t>(c) * kChunkSize;
+    uint64_t chunkEnd = std::min<uint64_t>(chunkStart + kChunkSize, fileOff);
+    size_t chunkLen = static_cast<size_t>(chunkEnd - chunkStart);
+    memset(chunkBuf, 0, chunkLen);
+
+    // 1. Write all OutputSection slices overlapping [chunkStart, chunkEnd).
+    for (const OutputSecSpan &span : osecSpans) {
+      if (span.end <= chunkStart)
+        continue;
+      if (span.start >= chunkEnd)
+        break;
+      const OutputSection *osec = span.osec;
+      if (const auto *concatOsec = dyn_cast<ConcatOutputSection>(osec)) {
+        writeConcatRange(concatOsec->inputs, span.start, chunkBuf, chunkStart,
+                         chunkEnd, textCache);
+        if (const auto *textOsec = dyn_cast<TextOutputSection>(osec))
+          writeConcatRange(textOsec->getThunks(), span.start, chunkBuf,
+                           chunkStart, chunkEnd, textCache);
+      } else if (span.start >= chunkStart && span.end <= chunkEnd) {
+        ScopedOutputBuffer scope(chunkBuf, chunkStart);
+        osec->writeTo(chunkBuf + (span.start - chunkStart));
+        if (genUuid && osec == in.header) {
+          assert(c == 0);
+          uuidFileOff =
+              static_cast<uint64_t>(uuidCommand->getUuidBuf() - chunkBuf);
+        }
+      } else if (osec->supportsWriteSlice()) {
+        uint64_t copyStart = std::max(span.start, chunkStart);
+        uint64_t copyEnd = std::min(span.end, chunkEnd);
+        ScopedOutputBuffer scope(chunkBuf, chunkStart);
+        osec->writeSlice(chunkBuf + (copyStart - chunkStart),
+                         copyStart - span.start, copyEnd - copyStart);
+      } else {
+        assert(span.preRenderedIdx >= 0);
+        uint64_t copyStart = std::max(span.start, chunkStart);
+        uint64_t copyEnd = std::min(span.end, chunkEnd);
+        memcpy(chunkBuf + (copyStart - chunkStart),
+               preRendered[span.preRenderedIdx].data() +
+                   (copyStart - span.start),
+               static_cast<size_t>(copyEnd - copyStart));
+      }
+    }
+
+    // 2. Apply ARM64 linker optimization hints contained in this chunk.
+    if (!chunkLohs.empty() && !chunkLohs[c].empty())
+      applyResolvedOptimizationHintsChunk(chunkBuf, chunkStart, chunkLohs[c]);
+
+    // 3. Link chained fixups for 16 KiB pages inside this chunk.
+    applyFixupsInChunk(chunkBuf, chunkStart, chunkEnd);
+
+    // 4. Compute UUID chunk hash while chunk is hot in L2 cache.
+    if (genUuid)
+      uuidHashes[c] = xxh3_64bits({chunkBuf, chunkLen});
+
+    // 5. Compute 4 KiB CodeSignature SHA256 hashes while chunk is hot in L2.
+    if (hasCodeSig && chunkStart < codeSigFileOff) {
+      constexpr uint64_t kBlockSize = CodeSignatureSection::blockSize;
+      uint64_t sigEnd = std::min(chunkEnd, codeSigFileOff);
+      for (uint64_t bOff = chunkStart; bOff < sigEnd; bOff += kBlockSize) {
+        size_t bIdx = static_cast<size_t>(bOff / kBlockSize);
+        size_t bLen = static_cast<size_t>(std::min(kBlockSize, sigEnd - bOff));
+        const uint8_t *bPtr = chunkBuf + (bOff - chunkStart);
+        if (genUuid && c == 0 && bOff < uuidFileOff + 16 &&
+            bOff + bLen > uuidFileOff) {
+          SavedUuidBlock sb;
+          sb.blockIdx = bIdx;
+          sb.blockFileOff = bOff;
+          sb.blockLen = bLen;
+          memcpy(sb.data.data(), bPtr, bLen);
+          savedUuidBlocks.push_back(sb);
+        } else {
+          CodeSignatureSection::hashBlock(
+              bPtr, bLen,
+              codeSigHashes.data() + bIdx * CodeSignatureSection::hashSize);
+        }
+      }
+    }
+
+    // 6. Write chunk directly to temp file (no mmap!).
+    if (!pwriteFull(temp.FD, chunkBuf, chunkLen, chunkStart))
+      ioFailed.store(true, std::memory_order_relaxed);
+  };
+
+  {
+    TimeTraceScope writeScope("Write output sections");
+    size_t maxThreads =
+        std::max<size_t>(1, parallel::strategy.compute_thread_count());
+    size_t numWorkers =
+        std::min<size_t>(numChunks, std::min<size_t>(maxThreads, 12));
+    MmapRegion chunkArena(numWorkers * kChunkSize);
+    std::atomic<size_t> nextChunk{0};
+
+    auto workerFn = [&](size_t wIdx) {
+      uint8_t *chunkBuf = chunkArena.data() + wIdx * kChunkSize;
+      WorkerTextCache textCache;
+      while (!ioFailed.load(std::memory_order_relaxed)) {
+        size_t c = nextChunk.fetch_add(1, std::memory_order_relaxed);
+        if (c >= numChunks)
+          break;
+        processChunk(c, chunkBuf, textCache);
+      }
+    };
+
+    if (numWorkers <= 1) {
+      workerFn(0);
+    } else {
+      parallel::TaskGroup tg;
+      for (size_t w = 0; w < numWorkers; ++w)
+        tg.spawn([&, w]() { workerFn(w); });
+    }
+  }
+
+  if (ioFailed.load(std::memory_order_relaxed)) {
+    consumeError(temp.discard());
+    fatal("failed to write output '" + config->outputFile + "'");
+  }
+  if (errorCount()) {
+    consumeError(temp.discard());
+    return true;
+  }
+
+  // Finalize UUID, patch it into the output file, and hash saved UUID page(s).
+  if (genUuid) {
+    uuidHashes[numChunks] = xxh3_64bits(sys::path::filename(config->finalOutput));
+    uint64_t digest = xxh3_64bits({reinterpret_cast<uint8_t *>(uuidHashes.data()),
+                                   uuidHashes.size() * sizeof(uint64_t)});
+    uint8_t uuidBytes[16];
+    LCUuid::formatUuid(digest, uuidBytes);
+    if (!pwriteFull(temp.FD, uuidBytes, sizeof(uuidBytes), uuidFileOff)) {
+      consumeError(temp.discard());
+      fatal("failed to write UUID to '" + config->outputFile + "'");
+    }
+    for (SavedUuidBlock &sb : savedUuidBlocks) {
+      uint64_t patchStart = std::max(sb.blockFileOff, uuidFileOff);
+      uint64_t patchEnd =
+          std::min(sb.blockFileOff + sb.blockLen, uuidFileOff + 16);
+      memcpy(sb.data.data() + (patchStart - sb.blockFileOff),
+             uuidBytes + (patchStart - uuidFileOff),
+             static_cast<size_t>(patchEnd - patchStart));
+      CodeSignatureSection::hashBlock(
+          sb.data.data(), sb.blockLen,
+          codeSigHashes.data() + sb.blockIdx * CodeSignatureSection::hashSize);
+    }
+  }
+
+  // Write CodeSignature SHA256 hashes (no msync needed without mmap!).
+  if (hasCodeSig && !codeSigHashes.empty()) {
+    if (!pwriteFull(temp.FD, codeSigHashes.data(), codeSigHashes.size(),
+                    codeSigFileOff + codeSignatureSection->allHeadersSize)) {
+      consumeError(temp.discard());
+      fatal("failed to write code signature to '" + config->outputFile + "'");
+    }
+  }
+
+  if (auto e = temp.keep(config->outputFile))
+    fatal("failed to write output '" + config->outputFile +
+          "': " + toString(std::move(e)));
+  return true;
+#endif
+}
+
 void Writer::writeOutputFile() {
   TimeTraceScope timeScope("Write output file");
-  openFile();
   reportPendingUndefinedSymbols();
   if (errorCount())
     return;
+  if (writeOutputStreaming())
+    return;
+  openFile();
   writeSections();
   applyOptimizationHints();
   buildFixupChains();
@@ -1482,18 +1962,29 @@ template <class LP> void Writer::run() {
   sortSegmentsAndSections();
   createLoadCommands<LP>();
   finalizeAddresses();
+  reportPendingUndefinedSymbols();
+  if (errorCount())
+    return;
+  // All name-based symbol lookups are complete; release sharded DenseMaps
+  // before __LINKEDIT finalization allocates symtab/export buffers.
+  symtab->releaseLookupMaps();
 
-  llvm::thread mapFileWriter([&] {
-    if (LLVM_ENABLE_THREADS && config->timeTraceEnabled)
-      timeTraceProfilerInitialize(config->timeTraceGranularity, "writeMapFile");
-    writeMapFile();
-    if (LLVM_ENABLE_THREADS && config->timeTraceEnabled)
-      timeTraceProfilerFinishThread();
-  });
+  std::optional<llvm::thread> mapFileWriter;
+  if (!config->mapFile.empty()) {
+    mapFileWriter.emplace([&] {
+      if (LLVM_ENABLE_THREADS && config->timeTraceEnabled)
+        timeTraceProfilerInitialize(config->timeTraceGranularity,
+                                    "writeMapFile");
+      writeMapFile();
+      if (LLVM_ENABLE_THREADS && config->timeTraceEnabled)
+        timeTraceProfilerFinishThread();
+    });
+  }
 
   finalizeLinkEditSegment();
   writeOutputFile();
-  mapFileWriter.join();
+  if (mapFileWriter)
+    mapFileWriter->join();
 }
 
 template <class LP> void macho::writeResult() { Writer().run<LP>(); }

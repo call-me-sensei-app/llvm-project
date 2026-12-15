@@ -521,3 +521,144 @@ void macho::applyOptimizationHints(uint8_t *outBuf, const ObjFile &obj) {
       applyAdrpAdrp(buf, section, args[0] - sectionAddr, args[1] - sectionAddr);
   });
 }
+
+void macho::collectOptimizationHints(const ObjFile &obj,
+                                     SmallVectorImpl<ResolvedLOH> &out) {
+  ArrayRef<uint8_t> data = obj.getOptimizationHints();
+  if (data.empty())
+    return;
+
+  const ConcatInputSection *section = nullptr;
+  uint64_t sectionAddr = 0;
+
+  auto findSection = [&](uint64_t addr) {
+    if (section && addr >= sectionAddr &&
+        addr < sectionAddr + section->getSize())
+      return true;
+
+    if (obj.sections.empty())
+      return false;
+    auto secIt = std::prev(llvm::upper_bound(
+        obj.sections, addr,
+        [](uint64_t off, const Section *sec) { return off < sec->addr; }));
+    const Section *sec = *secIt;
+
+    if (sec->subsections.empty())
+      return false;
+    auto subsecIt = std::prev(llvm::upper_bound(
+        sec->subsections, addr - sec->addr,
+        [](uint64_t off, Subsection subsec) { return off < subsec.offset; }));
+    const Subsection &subsec = *subsecIt;
+    const ConcatInputSection *isec =
+        dyn_cast_or_null<ConcatInputSection>(subsec.isec);
+    if (!isec || isec->shouldOmitFromOutput())
+      return false;
+
+    section = isec;
+    sectionAddr = subsec.offset + sec->addr;
+    return true;
+  };
+
+  auto isValidOffset = [&](uint64_t offset) {
+    if (offset < sectionAddr || offset >= sectionAddr + section->getSize()) {
+      error(toString(&obj) +
+            ": linker optimization hint spans multiple sections");
+      return false;
+    }
+    return true;
+  };
+
+  forEachHint(data, [&](uint64_t kind, ArrayRef<uint64_t> args) {
+    if (args.size() < 2)
+      return;
+    switch (kind) {
+    case LOH_ARM64_ADRP_ADRP:
+    case LOH_ARM64_ADRP_ADD:
+    case LOH_ARM64_ADRP_LDR:
+    case LOH_ARM64_ADRP_LDR_GOT:
+      if (!findSection(args[0]) || !isValidOffset(args[1]))
+        return;
+      out.push_back({section,
+                     {static_cast<uint32_t>(args[0] - sectionAddr),
+                      static_cast<uint32_t>(args[1] - sectionAddr), 0},
+                     static_cast<uint8_t>(kind)});
+      break;
+    case LOH_ARM64_ADRP_ADD_LDR:
+    case LOH_ARM64_ADRP_LDR_GOT_LDR:
+      if (args.size() < 3 || !findSection(args[0]) || !isValidOffset(args[1]) ||
+          !isValidOffset(args[2]))
+        return;
+      out.push_back({section,
+                     {static_cast<uint32_t>(args[0] - sectionAddr),
+                      static_cast<uint32_t>(args[1] - sectionAddr),
+                      static_cast<uint32_t>(args[2] - sectionAddr)},
+                     static_cast<uint8_t>(kind)});
+      break;
+    default:
+      break;
+    }
+  });
+}
+
+static void applyResolvedHintPass1(uint8_t *buf, const ResolvedLOH &h) {
+  switch (h.kind) {
+  case LOH_ARM64_ADRP_ADD:
+    applyAdrpAdd(buf, h.isec, h.off[0], h.off[1]);
+    break;
+  case LOH_ARM64_ADRP_LDR:
+    applyAdrpLdr(buf, h.isec, h.off[0], h.off[1]);
+    break;
+  case LOH_ARM64_ADRP_LDR_GOT:
+    applyAdrpLdrGot(buf, h.isec, h.off[0], h.off[1]);
+    break;
+  case LOH_ARM64_ADRP_ADD_LDR:
+    applyAdrpAddLdr(buf, h.isec, h.off[0], h.off[1], h.off[2]);
+    break;
+  case LOH_ARM64_ADRP_LDR_GOT_LDR:
+    applyAdrpLdrGotLdr(buf, h.isec, h.off[0], h.off[1], h.off[2]);
+    break;
+  default:
+    break;
+  }
+}
+
+void macho::applyResolvedOptimizationHints(uint8_t *secBuf,
+                                           const ConcatInputSection *isec,
+                                           ArrayRef<ResolvedLOH> hints) {
+  bool hasAdrpAdrp = false;
+  for (const ResolvedLOH &h : hints) {
+    if (h.kind == LOH_ARM64_ADRP_ADRP)
+      hasAdrpAdrp = true;
+    else
+      applyResolvedHintPass1(secBuf, h);
+  }
+  if (!hasAdrpAdrp)
+    return;
+  for (const ResolvedLOH &h : hints)
+    if (h.kind == LOH_ARM64_ADRP_ADRP)
+      applyAdrpAdrp(secBuf, isec, h.off[0], h.off[1]);
+}
+
+void macho::applyResolvedOptimizationHintsChunk(uint8_t *chunkBuf,
+                                                uint64_t chunkStart,
+                                                ArrayRef<ResolvedLOH> hints) {
+  bool hasAdrpAdrp = false;
+  for (const ResolvedLOH &h : hints) {
+    if (h.kind == LOH_ARM64_ADRP_ADRP) {
+      hasAdrpAdrp = true;
+      continue;
+    }
+    uint8_t *buf =
+        chunkBuf + (h.isec->parent->fileOff + h.isec->outSecOff - chunkStart);
+    applyResolvedHintPass1(buf, h);
+  }
+  if (!hasAdrpAdrp)
+    return;
+  for (const ResolvedLOH &h : hints) {
+    if (h.kind != LOH_ARM64_ADRP_ADRP)
+      continue;
+    uint8_t *buf =
+        chunkBuf + (h.isec->parent->fileOff + h.isec->outSecOff - chunkStart);
+    applyAdrpAdrp(buf, h.isec, h.off[0], h.off[1]);
+  }
+}

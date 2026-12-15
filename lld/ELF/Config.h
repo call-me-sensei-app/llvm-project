@@ -189,7 +189,7 @@ struct VersionDefinition {
 
 // Deferred file-load job: one per input, expanded by loadFiles().
 struct LoadJob {
-  enum Kind : uint8_t { Obj, Bitcode, Archive, Shared, Binary };
+  enum Kind : uint8_t { Obj, StreamedObj, Bitcode, Archive, Shared, Binary };
   llvm::MemoryBufferRef mbref;
   llvm::StringRef path;
   Kind kind;
@@ -197,7 +197,10 @@ struct LoadJob {
   bool lazy;
   bool asNeeded;
   bool withLOption;
+  uint8_t osabi = 0;
+  uint8_t abiVersion = 0;
   uint32_t groupId;
+  uint64_t fileSize = 0;
   SmallVector<std::unique_ptr<InputFile>, 0> out;
   std::vector<std::unique_ptr<llvm::MemoryBuffer>> thinBufs;
   SmallVector<std::pair<std::string, llvm::StringRef>, 0> tarEntries;

@@ -359,7 +359,7 @@ void GotSection::addEntry(Symbol *sym) {
 // Reports, with ld64's message, a rebase target the pointer format can't hold.
 static void reportUnencodableRebase(const uint8_t *buf, bool isAddress,
                                     uint64_t value) {
-  uint64_t fileOff = buf - in.bufferStart;
+  uint64_t fileOff = getOutputFileOffset(buf);
   std::string loc = "<unknown>";
   for (const OutputSegment *seg : outputSegments)
     if (fileOff >= seg->fileOff && fileOff - seg->fileOff < seg->fileSize)
@@ -1336,6 +1336,10 @@ void ExportSection::finalizeContents() {
 
 void ExportSection::writeTo(uint8_t *buf) const { trieBuilder.writeTo(buf); }
 
+void ExportSection::writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const {
+  trieBuilder.writeSlice(buf, off, len);
+}
+
 DataInCodeSection::DataInCodeSection()
     : LinkEditSection(segment_names::linkEdit, section_names::dataInCode) {}
 
@@ -1650,6 +1654,15 @@ void SymtabSection::finalizeContents() {
     break;
   }
 
+  // Pre-size symbol & string tables to avoid repeated reallocations.
+  size_t symtabHint = symtab->getSymbols().size();
+  if (symtabHint > 64) {
+    externalSymbols.reserve(symtabHint / 2);
+    if (config->localSymbolsPresence != SymtabPresence::None)
+      localSymbols.reserve(symtabHint / 2);
+    stringTableSection.reserve(symtabHint);
+  }
+
   // Local symbols aren't in the SymbolTable, so we walk the list of object
   // files to gather them.
   // But if `-x` is set, then we don't need to. localSymbolsHandler() will do
@@ -1702,6 +1715,8 @@ void SymtabSection::finalizeContents() {
               localSymbolsHandler(sym);
 
   emitStabs();
+  // No further strings will be added to stringTableSection after this point.
+  stringTableSection.clearMap();
   uint32_t symtabIndex = stabs.size();
   for (const SymtabEntry &entry :
        concat<SymtabEntry>(localSymbols, externalSymbols, undefinedSymbols)) {
@@ -1721,10 +1736,79 @@ public:
       : SymtabSection(stringTableSection) {}
   uint64_t getRawSize() const override;
   void writeTo(uint8_t *buf) const override;
+  bool supportsWriteSlice() const override { return true; }
+  void writeSlice(uint8_t *buf, uint64_t off, uint64_t len) const override;
+
+private:
+  void fillStab(typename LP::nlist &nList, const StabsEntry &entry) const;
+  void fillSym(typename LP::nlist &nList, const SymtabEntry &entry) const;
 };
 
 template <class LP> uint64_t SymtabSectionImpl<LP>::getRawSize() const {
   return getNumSymbols() * sizeof(typename LP::nlist);
+}
+
+template <class LP>
+void SymtabSectionImpl<LP>::fillStab(typename LP::nlist &nList,
+                                     const StabsEntry &entry) const {
+  nList.n_strx = entry.strx;
+  nList.n_type = entry.type;
+  nList.n_sect = entry.sect;
+  nList.n_desc = entry.desc;
+  nList.n_value = entry.value;
+}
+
+template <class LP>
+void SymtabSectionImpl<LP>::fillSym(typename LP::nlist &nList,
+                                    const SymtabEntry &entry) const {
+  nList.n_strx = entry.strx;
+  // TODO populate n_desc with more flags
+  if (auto *defined = dyn_cast<Defined>(entry.sym)) {
+    uint8_t scope = 0;
+    if (defined->privateExtern) {
+      // Private external -- dylib scoped symbol.
+      // Promote to non-external at link time.
+      scope = N_PEXT;
+    } else if (defined->isExternal()) {
+      // Normal global symbol.
+      scope = N_EXT;
+    } else {
+      // TU-local symbol from localSymbols.
+      scope = 0;
+    }
+
+    if (defined->isAbsolute()) {
+      nList.n_type = scope | N_ABS;
+      nList.n_sect = NO_SECT;
+      nList.n_value = defined->value;
+    } else {
+      nList.n_type = scope | N_SECT;
+      nList.n_sect = defined->isec()->parent->index;
+      // For the N_SECT symbol type, n_value is the address of the symbol
+      nList.n_value = defined->getVA();
+    }
+    nList.n_desc |= defined->isExternalWeakDef() ? N_WEAK_DEF : 0;
+    nList.n_desc |=
+        defined->referencedDynamically ? REFERENCED_DYNAMICALLY : 0;
+    if (config->outputType == MH_OBJECT)
+      nList.n_desc |= defined->isCold() ? N_COLD_FUNC : 0;
+  } else if (auto *dysym = dyn_cast<DylibSymbol>(entry.sym)) {
+    uint16_t n_desc = nList.n_desc;
+    int16_t ordinal = ordinalForDylibSymbol(*dysym);
+    if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
+      SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL);
+    else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE)
+      SET_LIBRARY_ORDINAL(n_desc, EXECUTABLE_ORDINAL);
+    else {
+      assert(ordinal > 0);
+      SET_LIBRARY_ORDINAL(n_desc, static_cast<uint8_t>(ordinal));
+    }
+
+    nList.n_type = N_EXT;
+    n_desc |= dysym->isWeakDef() ? N_WEAK_DEF : 0;
+    n_desc |= dysym->isWeakRef() ? N_WEAK_REF : 0;
+    nList.n_desc = n_desc;
+  }
 }
 
 template <class LP> void SymtabSectionImpl<LP>::writeTo(uint8_t *buf) const {
@@ -1732,65 +1816,48 @@ template <class LP> void SymtabSectionImpl<LP>::writeTo(uint8_t *buf) const {
   // Emit the stabs entries before the "real" symbols. We cannot emit them
   // after as that would render Symbol::symtabIndex inaccurate.
   for (const StabsEntry &entry : stabs) {
-    nList->n_strx = entry.strx;
-    nList->n_type = entry.type;
-    nList->n_sect = entry.sect;
-    nList->n_desc = entry.desc;
-    nList->n_value = entry.value;
+    fillStab(*nList, entry);
     ++nList;
   }
 
   for (const SymtabEntry &entry : concat<const SymtabEntry>(
            localSymbols, externalSymbols, undefinedSymbols)) {
-    nList->n_strx = entry.strx;
-    // TODO populate n_desc with more flags
-    if (auto *defined = dyn_cast<Defined>(entry.sym)) {
-      uint8_t scope = 0;
-      if (defined->privateExtern) {
-        // Private external -- dylib scoped symbol.
-        // Promote to non-external at link time.
-        scope = N_PEXT;
-      } else if (defined->isExternal()) {
-        // Normal global symbol.
-        scope = N_EXT;
-      } else {
-        // TU-local symbol from localSymbols.
-        scope = 0;
-      }
-
-      if (defined->isAbsolute()) {
-        nList->n_type = scope | N_ABS;
-        nList->n_sect = NO_SECT;
-        nList->n_value = defined->value;
-      } else {
-        nList->n_type = scope | N_SECT;
-        nList->n_sect = defined->isec()->parent->index;
-        // For the N_SECT symbol type, n_value is the address of the symbol
-        nList->n_value = defined->getVA();
-      }
-      nList->n_desc |= defined->isExternalWeakDef() ? N_WEAK_DEF : 0;
-      nList->n_desc |=
-          defined->referencedDynamically ? REFERENCED_DYNAMICALLY : 0;
-      if (config->outputType == MH_OBJECT)
-        nList->n_desc |= defined->isCold() ? N_COLD_FUNC : 0;
-    } else if (auto *dysym = dyn_cast<DylibSymbol>(entry.sym)) {
-      uint16_t n_desc = nList->n_desc;
-      int16_t ordinal = ordinalForDylibSymbol(*dysym);
-      if (ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
-        SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL);
-      else if (ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE)
-        SET_LIBRARY_ORDINAL(n_desc, EXECUTABLE_ORDINAL);
-      else {
-        assert(ordinal > 0);
-        SET_LIBRARY_ORDINAL(n_desc, static_cast<uint8_t>(ordinal));
-      }
-
-      nList->n_type = N_EXT;
-      n_desc |= dysym->isWeakDef() ? N_WEAK_DEF : 0;
-      n_desc |= dysym->isWeakRef() ? N_WEAK_REF : 0;
-      nList->n_desc = n_desc;
-    }
+    fillSym(*nList, entry);
     ++nList;
+  }
+}
+
+template <class LP>
+void SymtabSectionImpl<LP>::writeSlice(uint8_t *buf, uint64_t off,
+                                       uint64_t len) const {
+  uint64_t rawSize = getRawSize();
+  if (len == 0 || off >= rawSize)
+    return;
+  uint64_t endOff = std::min(off + len, rawSize);
+  constexpr size_t entSize = sizeof(typename LP::nlist);
+  size_t firstIdx = off / entSize;
+  size_t lastIdx = (endOff + entSize - 1) / entSize;
+  size_t nStabs = stabs.size();
+  size_t nLocal = localSymbols.size();
+  size_t nExt = externalSymbols.size();
+
+  for (size_t idx = firstIdx; idx < lastIdx; ++idx) {
+    typename LP::nlist ent = {};
+    if (idx < nStabs) {
+      fillStab(ent, stabs[idx]);
+    } else if (idx < nStabs + nLocal) {
+      fillSym(ent, localSymbols[idx - nStabs]);
+    } else if (idx < nStabs + nLocal + nExt) {
+      fillSym(ent, externalSymbols[idx - nStabs - nLocal]);
+    } else {
+      fillSym(ent, undefinedSymbols[idx - nStabs - nLocal - nExt]);
+    }
+    uint64_t entOff = static_cast<uint64_t>(idx) * entSize;
+    uint64_t copyStart = std::max(entOff, off);
+    uint64_t copyEnd = std::min(entOff + entSize, endOff);
+    memcpy(buf + (copyStart - off),
+           reinterpret_cast<const uint8_t *>(&ent) + (copyStart - entOff),
+           static_cast<size_t>(copyEnd - copyStart));
   }
 }
 
@@ -1886,11 +1953,46 @@ uint32_t StringTableSection::addString(StringRef str) {
   return strx;
 }
 
+void StringTableSection::reserve(size_t numStrings) {
+  strings.reserve(numStrings + 1);
+  if (config->dedupSymbolStrings)
+    stringMap.reserve(numStrings);
+}
+
+void StringTableSection::clearMap() {
+  llvm::DenseMap<llvm::CachedHashStringRef, uint32_t>().swap(stringMap);
+}
+
 void StringTableSection::writeTo(uint8_t *buf) const {
   uint32_t off = 0;
   for (StringRef str : strings) {
     memcpy(buf + off, str.data(), str.size());
+    buf[off + str.size()] = '\0';
     off += str.size() + 1; // account for null terminator
+  }
+}
+
+void StringTableSection::writeSlice(uint8_t *buf, uint64_t off,
+                                    uint64_t len) const {
+  if (len == 0 || off >= size)
+    return;
+  uint64_t endOff = off + len;
+  uint64_t cur = 0;
+  for (StringRef str : strings) {
+    uint64_t strEnd = cur + str.size() + 1;
+    if (strEnd <= off) {
+      cur = strEnd;
+      continue;
+    }
+    if (cur >= endOff)
+      break;
+    uint64_t dataEnd = cur + str.size();
+    uint64_t copyStart = std::max(cur, off);
+    uint64_t copyEnd = std::min(dataEnd, endOff);
+    if (copyEnd > copyStart)
+      memcpy(buf + (copyStart - off), str.data() + (copyStart - cur),
+             static_cast<size_t>(copyEnd - copyStart));
+    cur = strEnd;
   }
 }
 
@@ -1925,6 +2027,21 @@ uint32_t CodeSignatureSection::getBlockCount() const {
 
 uint64_t CodeSignatureSection::getRawSize() const {
   return allHeadersSize + getBlockCount() * hashSize;
+}
+
+void CodeSignatureSection::hashBlock(const uint8_t *data, size_t len,
+                                     uint8_t *output) {
+  sha256(data, len, output);
+}
+
+void CodeSignatureSection::writeSlice(uint8_t *buf, uint64_t off,
+                                      uint64_t len) const {
+  if (len == 0 || off >= allHeadersSize)
+    return;
+  SmallVector<uint8_t, 256> hdr(allHeadersSize, 0);
+  writeTo(hdr.data());
+  size_t n = static_cast<size_t>(std::min<uint64_t>(len, allHeadersSize - off));
+  memcpy(buf, hdr.data() + off, n);
 }
 
 void CodeSignatureSection::writeHashes(uint8_t *buf) const {
@@ -2012,6 +2129,28 @@ void CStringSection::writeTo(uint8_t *buf) const {
         continue;
       StringRef string = isec->getStringRef(i);
       memcpy(buf + piece.outSecOff, string.data(), string.size());
+    }
+  }
+}
+
+void CStringSection::writeSlice(uint8_t *buf, uint64_t off,
+                                uint64_t len) const {
+  if (len == 0)
+    return;
+  uint64_t endOff = off + len;
+  for (const CStringInputSection *isec : inputs) {
+    for (const auto &[i, piece] : llvm::enumerate(isec->pieces)) {
+      if (!piece.live)
+        continue;
+      StringRef string = isec->getStringRef(i);
+      uint64_t sStart = piece.outSecOff;
+      uint64_t sEnd = sStart + string.size();
+      if (sEnd <= off || sStart >= endOff)
+        continue;
+      uint64_t copyStart = std::max(sStart, off);
+      uint64_t copyEnd = std::min(sEnd, endOff);
+      memcpy(buf + (copyStart - off), string.data() + (copyStart - sStart),
+             static_cast<size_t>(copyEnd - copyStart));
     }
   }
 }
@@ -2168,6 +2307,25 @@ void DeduplicatedCStringSection::writeTo(uint8_t *buf) const {
   for (const auto &[s, outSecOff] : stringOffsetMap)
     if (s.size())
       memcpy(buf + outSecOff, s.data(), s.size());
+}
+
+void DeduplicatedCStringSection::writeSlice(uint8_t *buf, uint64_t off,
+                                            uint64_t len) const {
+  if (len == 0)
+    return;
+  uint64_t endOff = off + len;
+  for (const auto &[s, outSecOff] : stringOffsetMap) {
+    if (!s.size())
+      continue;
+    uint64_t sStart = outSecOff;
+    uint64_t sEnd = sStart + s.size();
+    if (sEnd <= off || sStart >= endOff)
+      continue;
+    uint64_t copyStart = std::max(sStart, off);
+    uint64_t copyEnd = std::min(sEnd, endOff);
+    memcpy(buf + (copyStart - off), s.data() + (copyStart - sStart),
+           static_cast<size_t>(copyEnd - copyStart));
+  }
 }
 
 uint64_t DeduplicatedCStringSection::getStringOffset(StringRef str) const {

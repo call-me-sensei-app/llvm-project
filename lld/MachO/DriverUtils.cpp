@@ -222,6 +222,8 @@ std::optional<StringRef> macho::resolveDylibPath(StringRef dylibPath) {
 // It's not uncommon to have multiple attempts to load a single dylib,
 // especially if it's a commonly re-exported core library.
 static DenseMap<CachedHashStringRef, DylibFile *> loadedDylibs;
+static SmallVector<std::pair<DylibFile *, MemoryBufferRef>, 4>
+    selectivelyLoadedDylibs;
 
 static StringRef realPathIfDifferent(StringRef path) {
   SmallString<128> realPathBuf;
@@ -236,7 +238,8 @@ static StringRef realPathIfDifferent(StringRef path) {
 }
 
 DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
-                            bool isBundleLoader, bool explicitlyLinked) {
+                            bool isBundleLoader, bool explicitlyLinked,
+                            bool onlyExistingInSymtab) {
   CachedHashStringRef path(mbref.getBufferIdentifier());
   DylibFile *&file = loadedDylibs[path];
   if (file) {
@@ -261,39 +264,48 @@ DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
     }
   }
 
-  DylibFile *newFile;
+  DylibFile *newFile = nullptr;
   file_magic magic = identify_magic(mbref.getBuffer());
   if (magic == file_magic::tapi_file) {
-    Expected<std::unique_ptr<InterfaceFile>> result = TextAPIReader::get(mbref);
-    if (!result) {
-      error("could not load TAPI file at " + mbref.getBufferIdentifier() +
-            ": " + toString(result.takeError()));
-      return nullptr;
-    }
-    file =
-        make<DylibFile>(**result, umbrella, isBundleLoader, explicitlyLinked);
+    newFile = tryLoadFastTBDv4(mbref, umbrella, isBundleLoader,
+                               explicitlyLinked, onlyExistingInSymtab, file);
+    if (!newFile) {
+      Expected<std::unique_ptr<InterfaceFile>> result =
+          TextAPIReader::get(mbref);
+      if (!result) {
+        error("could not load TAPI file at " + mbref.getBufferIdentifier() +
+              ": " + toString(result.takeError()));
+        return nullptr;
+      }
+      file = make<DylibFile>(**result, umbrella, isBundleLoader,
+                             explicitlyLinked, onlyExistingInSymtab);
 
-    // parseReexports() can recursively call loadDylib(). That's fine since
-    // we wrote the DylibFile we just loaded to the loadDylib cache via the
-    // `file` reference. But the recursive load can grow loadDylibs, so the
-    // `file` reference might become invalid after parseReexports() -- so copy
-    // the pointer it refers to before continuing.
-    newFile = file;
-    if (newFile->exportingFile)
-      newFile->parseReexports(**result);
+      // parseReexports() can recursively call loadDylib(). That's fine since
+      // we wrote the DylibFile we just loaded to the loadDylib cache via the
+      // `file` reference. But the recursive load can grow loadDylibs, so the
+      // `file` reference might become invalid after parseReexports() -- so copy
+      // the pointer it refers to before continuing.
+      newFile = file;
+      if (newFile->exportingFile)
+        newFile->parseReexports(**result, onlyExistingInSymtab);
+    }
   } else {
     assert(magic == file_magic::macho_dynamically_linked_shared_lib ||
            magic == file_magic::macho_dynamically_linked_shared_lib_stub ||
            magic == file_magic::macho_executable ||
            magic == file_magic::macho_bundle);
-    file = make<DylibFile>(mbref, umbrella, isBundleLoader, explicitlyLinked);
+    file = make<DylibFile>(mbref, umbrella, isBundleLoader, explicitlyLinked,
+                           onlyExistingInSymtab);
 
     // parseLoadCommands() can also recursively call loadDylib(). See comment
     // in previous block for why this means we must copy `file` here.
     newFile = file;
     if (newFile->exportingFile)
-      newFile->parseLoadCommands(mbref);
+      newFile->parseLoadCommands(mbref, onlyExistingInSymtab);
   }
+
+  if (onlyExistingInSymtab && newFile)
+    selectivelyLoadedDylibs.push_back({newFile, mbref});
 
   if (explicitlyLinked && !newFile->allowableClients.empty()) {
     bool allowed =
@@ -321,7 +333,19 @@ DylibFile *macho::loadDylib(MemoryBufferRef mbref, DylibFile *umbrella,
   return newFile;
 }
 
-void macho::resetLoadedDylibs() { loadedDylibs.clear(); }
+void macho::resetLoadedDylibs() {
+  loadedDylibs.clear();
+  selectivelyLoadedDylibs.clear();
+}
+
+void macho::populateDeferredDylibSymbols() {
+  if (selectivelyLoadedDylibs.empty())
+    return;
+  auto list = std::move(selectivelyLoadedDylibs);
+  selectivelyLoadedDylibs.clear();
+  for (auto &[dylib, mbref] : list)
+    dylib->populateAllSymbols(mbref);
+}
 
 std::optional<StringRef>
 macho::findPathCombination(const Twine &name,

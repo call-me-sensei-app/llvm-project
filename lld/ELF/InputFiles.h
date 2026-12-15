@@ -180,6 +180,7 @@ public:
   }
 
   StringRef getStringTable() const { return stringTable; }
+  void setOwnedStringTable(StringRef s) { stringTable = s; }
 
   ArrayRef<Symbol *> getLocalSymbols() {
     if (numSymbols == 0)
@@ -288,6 +289,43 @@ public:
   // but had one or more functions with the no_split_stack attribute.
   bool someNoSplitStack = false;
 
+  // Streamed/compacted standalone object state to avoid retaining full .o
+  // file mmaps in RSS across the entire link.
+  bool isStreamed = false;
+  bool isCompacted = false;
+  bool sectionsInitialized = false;
+  bool hasAddrsig = false;
+  uint64_t streamedFileSize = 0;
+  uint32_t textFileMinOff = 0;
+  uint32_t textFileMaxEnd = 0;
+  std::unique_ptr<char[]> ownedStrtab;
+  StringRef ownedShstrtab;
+  std::unique_ptr<uint8_t[]> ownedBlob;
+  ArrayRef<uint8_t> ownedAddrsig;
+  const uint8_t *ownedRelasPtr = nullptr;
+  const uint8_t *ownedEhRelaPtr = nullptr;
+  struct CompactRelaSpan {
+    uint32_t byteOff;
+    uint32_t count;
+    uint8_t isEh;
+  };
+  SmallVector<CompactRelaSpan, 0> compactRelas;
+  struct CompactGlobalSym {
+    uint32_t secIdx;
+    uint8_t binding;
+    uint8_t type;
+    uint64_t value;
+  };
+  CompactGlobalSym *compactGlobalSymsPtr = nullptr;
+  size_t numCompactGlobalSyms = 0;
+
+  void compactStreamedObject(ArrayRef<uint8_t> rawBuf);
+  void releaseEhRelas() { ownedEhRelaPtr = nullptr; }
+  void releaseOwnedRelas() {
+    ownedRelasPtr = nullptr;
+    SmallVector<CompactRelaSpan, 0>().swap(compactRelas);
+  }
+
   void initDwarf();
 
   void initSectionsAndLocalSyms();
@@ -391,6 +429,14 @@ InputFile *createInternalFile(Ctx &, StringRef name);
 std::unique_ptr<ELFFileBase> createObjFile(Ctx &, MemoryBufferRef mb,
                                            StringRef archiveName = "",
                                            bool lazy = false);
+std::unique_ptr<ELFFileBase> createStreamedObjFile(Ctx &ctx, StringRef path,
+                                                   uint64_t fileSize,
+                                                   uint8_t osabi,
+                                                   uint8_t abiVersion);
+bool preadFileRange(StringRef path, uint8_t *dst, size_t len, uint64_t off);
+void releaseStreamedEhRelaArena();
+void releaseStreamedRelaArena();
+void releaseStreamedPostParseArena();
 
 std::string replaceThinLTOSuffix(Ctx &, StringRef path);
 

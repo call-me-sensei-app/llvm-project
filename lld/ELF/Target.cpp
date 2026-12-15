@@ -29,6 +29,7 @@
 #include "RelocScan.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Writer.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/Object/ELF.h"
 
@@ -88,27 +89,61 @@ void elf::setTarget(Ctx &ctx) {
   }
 }
 
+namespace {
+thread_local const uint8_t *tlsOutputBuf = nullptr;
+thread_local uint64_t tlsOutputFileOff = 0;
+thread_local size_t tlsOutputSize = 0;
+} // namespace
+
+OutputBufferState elf::swapThreadLocalOutputBuffer(OutputBufferState next) {
+  OutputBufferState prev{tlsOutputBuf, tlsOutputFileOff, tlsOutputSize};
+  tlsOutputBuf = next.buf;
+  tlsOutputFileOff = next.fileOff;
+  tlsOutputSize = next.size;
+  return prev;
+}
+
 ErrorPlace elf::getErrorPlace(Ctx &ctx, const uint8_t *loc) {
   assert(loc != nullptr);
+  const bool inTlsBuf = tlsOutputBuf != nullptr && loc >= tlsOutputBuf &&
+                        loc < tlsOutputBuf + tlsOutputSize;
+  const uint64_t tlsLocFileOff =
+      inTlsBuf ? tlsOutputFileOff + static_cast<uint64_t>(loc - tlsOutputBuf)
+               : 0;
   for (InputSectionBase *d : ctx.inputSections) {
     auto *isec = dyn_cast<InputSection>(d);
     if (!isec || !isec->getParent() || (isec->type & SHT_NOBITS))
       continue;
 
-    const uint8_t *isecLoc =
-        ctx.bufferStart
-            ? (ctx.bufferStart + isec->getParent()->offset + isec->outSecOff)
-            : isec->contentMaybeDecompress().data();
-    if (isecLoc == nullptr) {
-      assert(isa<SyntheticSection>(isec) && "No data but not synthetic?");
-      continue;
+    uint64_t secOff = 0;
+    bool matched = false;
+    if (inTlsBuf) {
+      uint64_t isecFileOff = isec->getParent()->offset + isec->outSecOff;
+      if (isecFileOff <= tlsLocFileOff &&
+          tlsLocFileOff < isecFileOff + isec->getSize()) {
+        secOff = tlsLocFileOff - isecFileOff;
+        matched = true;
+      }
+    } else {
+      const uint8_t *isecLoc =
+          ctx.bufferStart
+              ? (ctx.bufferStart + isec->getParent()->offset + isec->outSecOff)
+              : isec->contentMaybeDecompress().data();
+      if (isecLoc == nullptr) {
+        assert(isa<SyntheticSection>(isec) && "No data but not synthetic?");
+        continue;
+      }
+      if (isecLoc <= loc && loc < isecLoc + isec->getSize()) {
+        secOff = loc - isecLoc;
+        matched = true;
+      }
     }
-    if (isecLoc <= loc && loc < isecLoc + isec->getSize()) {
-      std::string objLoc = isec->getLocation(loc - isecLoc);
+    if (matched) {
+      std::string objLoc = isec->getLocation(secOff);
       // Return object file location and source file location.
       ELFSyncStream msg(ctx, DiagLevel::None);
       if (isec->file)
-        msg << isec->getSrcMsg(*ctx.dummySym, loc - isecLoc);
+        msg << isec->getSrcMsg(*ctx.dummySym, secOff);
       return {isec, objLoc + ": ", std::string(msg.str())};
     }
   }

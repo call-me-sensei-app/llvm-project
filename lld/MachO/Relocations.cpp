@@ -11,6 +11,7 @@
 #include "Symbols.h"
 #include "SyntheticSections.h"
 #include "Target.h"
+#include "Writer.h"
 
 #include "lld/Common/ErrorHandler.h"
 
@@ -102,7 +103,7 @@ InputSection *macho::offsetToInputSection(uint64_t *off) {
 void macho::reportRangeError(void *loc, const Relocation &r, const Twine &v,
                              uint8_t bits, int64_t min, uint64_t max) {
   std::string hint;
-  uint64_t off = reinterpret_cast<const uint8_t *>(loc) - in.bufferStart;
+  uint64_t off = getOutputFileOffset(loc);
   const InputSection *isec = offsetToInputSection(&off);
   std::string locStr = isec ? isec->getLocation(off) : "(invalid location)";
   if (auto *sym = dyn_cast_if_present<Symbol *>(r.referent))

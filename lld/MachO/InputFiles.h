@@ -157,18 +157,32 @@ struct FDE {
   InputSection *lsda;
 };
 
+struct ObjParseState;
+
 // .o file
 class ObjFile final : public InputFile {
 public:
   ObjFile(MemoryBufferRef mb, uint32_t modTime, StringRef archiveName,
           bool lazy = false, bool forceHidden = false, bool compatArch = true,
-          bool builtFromBitcode = false);
+          bool builtFromBitcode = false, bool deferParse = false);
   ArrayRef<llvm::MachO::data_in_code_entry> getDataInCode() const;
   ArrayRef<uint8_t> getOptimizationHints() const;
   template <class LP> void parse();
+  template <class LP> bool checkCompat();
+  template <class LP> void prepareParse(ObjParseState &state);
+  template <class LP>
+  void prepareParseStreamed(ObjParseState &state,
+                            std::vector<uint8_t> &rawBuf);
+  void registerParsedSymbols(ObjParseState &state);
+  template <class LP> void parseUnwindParallel(ObjParseState &state);
+  template <class LP>
+  void finishStreamedParallel(ObjParseState &state,
+                              ArrayRef<uint8_t> rawBuf);
+  void finishEhAndDebug(ObjParseState &state);
   template <class LP>
   void parseLinkerOptions(llvm::SmallVectorImpl<StringRef> &LinkerOptions);
   void parseDeferredRelocations();
+  void releaseUnwindData() { ownedUnwind.reset(); }
 
   static bool classof(const InputFile *f) { return f->kind() == ObjKind; }
 
@@ -183,6 +197,17 @@ public:
   const uint32_t modTime;
   bool forceHidden;
   bool builtFromBitcode;
+  bool hasLocalPersonality = false;
+  bool isStreamed = false;
+  bool hasDeferredText = false;
+  bool relocationsParsed = false;
+  uint32_t textFileOff = 0;
+  uint32_t textFileSize = 0;
+  uint32_t textSectionIdx = UINT32_MAX;
+  std::unique_ptr<uint8_t[]> ownedBlob;
+  std::unique_ptr<uint8_t[]> ownedUnwind;
+  ArrayRef<uint8_t> ownedLoh;
+  ArrayRef<llvm::MachO::data_in_code_entry> ownedDataInCode;
   std::vector<ConcatInputSection *> debugSections;
   std::vector<CallGraphEntry> callGraph;
   llvm::DenseMap<ConcatInputSection *, FDE> fdes;
@@ -191,11 +216,17 @@ public:
 private:
   llvm::once_flag initDwarf;
   template <class LP> void parseLazy();
-  template <class SectionHeader> void parseSections(ArrayRef<SectionHeader>);
+  template <class SectionHeader, bool ThreadLocal = false>
+  void parseSections(ArrayRef<SectionHeader>,
+                     ArrayRef<const uint8_t *> sectionDataPtrs = {});
   template <class LP>
   void parseSymbols(ArrayRef<typename LP::section> sectionHeaders,
                     ArrayRef<typename LP::nlist> nList, const char *strtab,
                     bool subsectionsViaSymbols);
+  template <class LP>
+  void prepareSymbols(ArrayRef<typename LP::section> sectionHeaders,
+                      ArrayRef<typename LP::nlist> nList, const char *strtab,
+                      bool subsectionsViaSymbols, ObjParseState &state);
   template <class NList>
   Symbol *parseNonSectionSymbol(const NList &sym, const char *strtab);
   template <class SectionHeader>
@@ -203,7 +234,9 @@ private:
                         const SectionHeader &, Section &);
   template <class LP> void parseDeferredRelocationsImpl();
   void parseDebugInfo();
+  template <bool ThreadLocal = false>
   void splitEhFrames(ArrayRef<uint8_t> dataArr, Section &ehFrameSection);
+  template <bool ThreadLocal = false>
   void registerCompactUnwind(Section &compactUnwindSection);
   void registerEhFrames(Section &ehFrameSection);
 };
@@ -214,6 +247,9 @@ public:
   OpaqueFile(MemoryBufferRef mb, StringRef segName, StringRef sectName);
   static bool classof(const InputFile *f) { return f->kind() == OpaqueKind; }
 };
+
+struct FastTBDFile;
+struct FastTBDDoc;
 
 // .dylib or .tbd file
 class DylibFile final : public InputFile {
@@ -226,14 +262,22 @@ public:
   // to the root. On the other hand, if a dylib is being directly loaded
   // (through an -lfoo flag), then `umbrella` should be a nullptr.
   explicit DylibFile(MemoryBufferRef mb, DylibFile *umbrella,
-                     bool isBundleLoader, bool explicitlyLinked);
+                     bool isBundleLoader, bool explicitlyLinked,
+                     bool onlyExistingInSymtab = false);
   explicit DylibFile(const llvm::MachO::InterfaceFile &interface,
                      DylibFile *umbrella, bool isBundleLoader,
-                     bool explicitlyLinked);
+                     bool explicitlyLinked, bool onlyExistingInSymtab = false);
+  explicit DylibFile(MemoryBufferRef mb, const FastTBDDoc &doc,
+                     DylibFile *umbrella, bool isBundleLoader,
+                     bool explicitlyLinked, bool onlyExistingInSymtab = false);
   explicit DylibFile(DylibFile *umbrella);
 
-  void parseLoadCommands(MemoryBufferRef mb);
-  void parseReexports(const llvm::MachO::InterfaceFile &interface);
+  void parseLoadCommands(MemoryBufferRef mb, bool onlyExistingInSymtab = false);
+  void parseReexports(const llvm::MachO::InterfaceFile &interface,
+                      bool onlyExistingInSymtab = false);
+  void parseReexports(const FastTBDFile &fastFile, const FastTBDDoc &doc,
+                      bool onlyExistingInSymtab = false);
+  void populateAllSymbols(MemoryBufferRef mb);
   bool isReferenced() const { return numReferencedSymbols > 0; }
   bool isExplicitlyLinked() const;
   void setExplicitlyLinked() { explicitlyLinked = true; }
@@ -274,14 +318,23 @@ private:
   DylibFile *getSyntheticDylib(StringRef installName, uint32_t currentVersion,
                                uint32_t compatVersion);
 
-  bool handleLDSymbol(StringRef originalName);
-  void handleLDPreviousSymbol(StringRef name, StringRef originalName);
+  bool handleLDSymbol(StringRef originalName, bool onlyExistingInSymtab = false);
+  void handleLDPreviousSymbol(StringRef name, StringRef originalName,
+                              bool onlyExistingInSymtab = false);
   void handleLDInstallNameSymbol(StringRef name, StringRef originalName);
   void handleLDHideSymbol(StringRef name, StringRef originalName);
   void checkAppExtensionSafety(bool dylibIsAppExtensionSafe) const;
-  void parseExportedSymbols(uint32_t offset, uint32_t size);
+  void parseExportedSymbols(uint32_t offset, uint32_t size,
+                            bool onlyExistingInSymtab = false);
+  void populateFastTBDSymbols(const FastTBDDoc &doc, bool onlyExistingInSymtab);
+  void populateInterfaceSymbols(const llvm::MachO::InterfaceFile &interface,
+                                bool onlyExistingInSymtab);
   void loadReexport(StringRef path, DylibFile *umbrella,
-                    const llvm::MachO::InterfaceFile *currentTopLevelTapi);
+                    const llvm::MachO::InterfaceFile *currentTopLevelTapi,
+                    bool onlyExistingInSymtab = false);
+  void loadReexportFast(StringRef path, DylibFile *umbrella,
+                        const FastTBDFile &currentFastTapi,
+                        bool onlyExistingInSymtab = false);
 
   llvm::DenseSet<llvm::CachedHashStringRef> hiddenSymbols;
 };
@@ -331,8 +384,24 @@ extern llvm::DenseMap<llvm::CachedHashStringRef, MemoryBufferRef> cachedReads;
 extern llvm::SmallVector<StringRef> unprocessedLCLinkerOptions;
 
 std::optional<MemoryBufferRef> readFile(StringRef path);
+std::optional<MemoryBufferRef>
+registerMemoryBuffer(StringRef path, std::unique_ptr<llvm::MemoryBuffer> mb);
+DylibFile *tryLoadFastTBDv4(MemoryBufferRef mbref, DylibFile *umbrella,
+                            bool isBundleLoader, bool explicitlyLinked,
+                            bool onlyExistingInSymtab, DylibFile *&cacheSlot);
+void parseObjFilesBatch(ArrayRef<ObjFile *> objs);
 
 void parseDeferredRelocations();
+
+struct StreamedObjDesc {
+  StringRef path;
+  uint32_t modTime = 0;
+  uint64_t fileSize = 0;
+};
+void parseStreamedObjFilesBatch(ArrayRef<StreamedObjDesc> descs,
+                                llvm::SmallVectorImpl<ObjFile *> &outObjs);
+bool preadFileRange(StringRef path, uint8_t *dst, size_t len, uint64_t off);
+void releaseStreamedUnwindArena();
 
 void extract(InputFile &file, StringRef reason);
 

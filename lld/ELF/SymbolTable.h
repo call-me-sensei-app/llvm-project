@@ -70,6 +70,12 @@ public:
   void scanVersionScript();
 
   Symbol *find(StringRef name);
+  void releaseLookupMaps() {
+    for (Shard &s : shards)
+      llvm::DenseMap<llvm::CachedHashStringRef, Symbol *>().swap(s.map);
+    llvm::DenseMap<llvm::CachedHashStringRef, const InputFile *>().swap(
+        comdatGroups);
+  }
 
   Symbol *addUnusedUndefined(StringRef name,
                              uint8_t binding = llvm::ELF::STB_GLOBAL);

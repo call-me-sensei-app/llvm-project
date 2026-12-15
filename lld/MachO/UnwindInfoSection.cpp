@@ -125,6 +125,7 @@ struct SecondLevelPage {
   size_t entryIndex;
   size_t entryCount;
   size_t byteCount;
+  uint32_t lsdaStartIndex = 0;
   std::vector<compact_unwind_encoding_t> localEncodings;
   EncodingMap localEncodingIndexes;
 };
@@ -146,20 +147,17 @@ private:
   Symbol *canonicalizePersonality(Symbol *);
 
   uint64_t unwindInfoSize = 0;
-  SmallVector<decltype(symbols)::value_type, 0> symbolsVec;
   CompactUnwindLayout cuLayout;
   std::vector<std::pair<compact_unwind_encoding_t, size_t>> commonEncodings;
   EncodingMap commonEncodingIndexes;
   // The entries here will be in the same order as their originating symbols
-  // in symbolsVec.
+  // in symbols.
   std::vector<CompactUnwindEntry> cuEntries;
   std::vector<Symbol *> personalities;
   SmallDenseMap<std::pair<InputSection *, uint64_t /* addend */>, Symbol *>
       personalityTable;
   // Indices into cuEntries for CUEs with a non-null LSDA.
   std::vector<size_t> entriesWithLsda;
-  // Map of cuEntries index to an index within the LSDA array.
-  DenseMap<size_t, uint32_t> lsdaIndex;
   std::vector<SecondLevelPage> secondLevelPages;
   uint64_t level2PagesOffset = 0;
   // The highest-address function plus its size. The unwinder needs this to
@@ -183,25 +181,59 @@ UnwindInfoSection::UnwindInfoSection()
 // function symbols for each unique address regardless of whether they have
 // associated unwind info.
 void UnwindInfoSection::addSymbol(const Defined *d) {
-  if (d->unwindEntry())
+  bool hasUnwind = d->unwindEntry() != nullptr;
+  if (hasUnwind)
     allEntriesAreOmitted = false;
-  // We don't yet know the final output address of this symbol, but we know that
-  // they are uniquely determined by a combination of the isec and value, so
-  // we use that as the key here.
-  auto p = symbols.insert({{d->isec(), d->value}, d});
-  // If we have multiple symbols at the same address, only one of them can have
-  // an associated unwind entry.
-  if (!p.second && d->unwindEntry()) {
-    assert(p.first->second == d || !p.first->second->unwindEntry());
-    p.first->second = d;
+
+  // Most function symbols sit at offset 0 of their own subsection. Track them
+  // with two bits on InputSection so we avoid building a large hash table.
+  InputSection *isec = d->isec();
+  if (d->value == 0) {
+    if (!isec->hasUnwindSymAtZero) {
+      isec->hasUnwindSymAtZero = true;
+      if (hasUnwind)
+        isec->hasZeroUnwindEntry = true;
+      symbols.push_back(d);
+    } else if (hasUnwind && !isec->hasZeroUnwindEntry) {
+      isec->hasZeroUnwindEntry = true;
+      zeroOverrides[isec] = d;
+    }
+    return;
+  }
+
+  auto [it, inserted] =
+      nonZeroSymbols.try_emplace({isec, d->value}, symbols.size());
+  if (inserted) {
+    symbols.push_back(d);
+  } else if (hasUnwind) {
+    const Defined *&slot = symbols[it->second];
+    assert(slot == d || !slot->unwindEntry());
+    slot = d;
   }
 }
 
+void UnwindInfoSection::resolveZeroOverrides() {
+  if (!zeroOverrides.empty()) {
+    for (const Defined *&d : symbols) {
+      if (d->value == 0) {
+        auto it = zeroOverrides.find(d->isec());
+        if (it != zeroOverrides.end()) {
+          assert(d == it->second || !d->unwindEntry());
+          d = it->second;
+        }
+      }
+    }
+    zeroOverrides.clear();
+  }
+  if (!nonZeroSymbols.empty())
+    nonZeroSymbols.clear();
+}
+
 void UnwindInfoSectionImpl::prepare() {
+  resolveZeroOverrides();
   // This iteration needs to be deterministic, since prepareRelocations may add
-  // entries to the GOT. Hence the use of a MapVector for
-  // UnwindInfoSection::symbols.
-  for (const Defined *d : make_second_range(symbols))
+  // entries to the GOT.
+  for (const Defined *d : symbols)
     if (d->unwindEntry()) {
       if (d->unwindEntry()->getName() == section_names::compactUnwind) {
         prepareRelocations(d->unwindEntry());
@@ -365,9 +397,9 @@ Symbol *UnwindInfoSectionImpl::canonicalizePersonality(Symbol *personality) {
 // is no source address to make a relative location meaningful.
 void UnwindInfoSectionImpl::relocateCompactUnwind(
     std::vector<CompactUnwindEntry> &cuEntries) {
-  parallelFor(0, symbolsVec.size(), [&](size_t i) {
+  parallelFor(0, symbols.size(), [&](size_t i) {
     CompactUnwindEntry &cu = cuEntries[i];
-    const Defined *d = symbolsVec[i].second;
+    const Defined *d = symbols[i];
     cu.functionAddress = d->getVA();
     if (!d->unwindEntry())
       return;
@@ -399,12 +431,12 @@ void UnwindInfoSectionImpl::relocateCompactUnwind(
 
     assert(d->unwindEntry()->getName() == section_names::compactUnwind);
 
-    auto buf =
-        reinterpret_cast<const uint8_t *>(d->unwindEntry()->data.data()) -
-        target->wordSize;
-    cu.functionLength =
-        support::endian::read32le(buf + cuLayout.functionLengthOffset);
-    cu.encoding = support::endian::read32le(buf + cuLayout.encodingOffset);
+    const auto *cuData =
+        reinterpret_cast<const uint8_t *>(d->unwindEntry()->data.data());
+    cu.functionLength = support::endian::read32le(
+        cuData + (cuLayout.functionLengthOffset - target->wordSize));
+    cu.encoding = support::endian::read32le(
+        cuData + (cuLayout.encodingOffset - target->wordSize));
     for (const Relocation &r : d->unwindEntry()->relocs) {
       if (r.offset == cuLayout.personalityOffset)
         cu.personality = cast<Symbol *>(r.referent);
@@ -412,6 +444,10 @@ void UnwindInfoSectionImpl::relocateCompactUnwind(
         cu.lsda = r.getReferentInputSection();
     }
   });
+  for (InputFile *f : inputFiles)
+    if (auto *obj = dyn_cast<ObjFile>(f))
+      obj->releaseUnwindData();
+  releaseStreamedUnwindArena();
 }
 
 // There should only be a handful of unique personality pointers, so we can
@@ -466,6 +502,7 @@ static bool canFoldEncoding(compact_unwind_encoding_t encoding) {
 // Scan the __LD,__compact_unwind entries and compute the space needs of
 // __TEXT,__unwind_info and __TEXT,__eh_frame.
 void UnwindInfoSectionImpl::finalize() {
+  resolveZeroOverrides();
   if (symbols.empty())
     return;
 
@@ -477,16 +514,19 @@ void UnwindInfoSectionImpl::finalize() {
   // and without any LSDA. Folding is necessary because it reduces the
   // number of CU entries by as much as 3 orders of magnitude!
   cuEntries.resize(symbols.size());
-  // The "map" part of the symbols MapVector was only needed for deduplication
-  // in addSymbol(). Now that we are done adding, move the contents to a plain
-  // std::vector for indexed access.
-  symbolsVec = symbols.takeVector();
   relocateCompactUnwind(cuEntries);
+  // Release symbol list once cuEntries are populated.
+  std::vector<const Defined *>().swap(symbols);
 
   // Sort the entries by address.
-  llvm::sort(cuEntries, [&](auto &a, auto &b) {
+  auto cmpByAddr = [](const CompactUnwindEntry &a,
+                      const CompactUnwindEntry &b) {
     return a.functionAddress < b.functionAddress;
-  });
+  };
+  if (cuEntries.size() > 4096)
+    parallelSort(cuEntries, cmpByAddr);
+  else
+    llvm::sort(cuEntries, cmpByAddr);
 
   // Record the ending boundary before we fold the entries.
   cueEndBoundary =
@@ -533,6 +573,7 @@ void UnwindInfoSectionImpl::finalize() {
     foldBegin = foldEnd;
   }
   cuEntries.erase(foldWrite, cuEntries.end());
+  cuEntries.shrink_to_fit();
 
   encodePersonalities();
 
@@ -614,8 +655,13 @@ void UnwindInfoSectionImpl::finalize() {
     }
   }
 
+  size_t pageIdx = 0;
   for (size_t i = 0; i < cuEntries.size(); ++i) {
-    lsdaIndex[i] = entriesWithLsda.size();
+    while (pageIdx < secondLevelPages.size() &&
+           secondLevelPages[pageIdx].entryIndex == i) {
+      secondLevelPages[pageIdx].lsdaStartIndex = entriesWithLsda.size();
+      ++pageIdx;
+    }
     if (cuEntries[i].lsda)
       entriesWithLsda.push_back(i);
   }
@@ -674,7 +720,7 @@ void UnwindInfoSectionImpl::writeTo(uint8_t *buf) const {
     iep->functionOffset = cuEntries[idx].functionAddress - in.header->addr;
     iep->secondLevelPagesSectionOffset = l2PagesOffset;
     iep->lsdaIndexArraySectionOffset =
-        lsdaOffset + lsdaIndex.lookup(idx) *
+        lsdaOffset + page.lsdaStartIndex *
                          sizeof(unwind_info_section_header_lsda_index_entry);
     iep++;
     l2PagesOffset += SECOND_LEVEL_PAGE_BYTES;
