@@ -40,9 +40,6 @@ static void tryEmitAutoInitRemark(ArrayRef<Instruction *> Instructions,
 }
 
 static void runImpl(Function &F, const TargetLibraryInfo &TLI) {
-  if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, REMARK_PASS))
-    return;
-
   // Track all annotated instructions aggregated based on their debug location.
   DenseMap<MDNode *, SmallVector<Instruction *, 4>> DebugLoc2Annotated;
 
@@ -84,6 +81,10 @@ static void runImpl(Function &F, const TargetLibraryInfo &TLI) {
 
 PreservedAnalyses AnnotationRemarksPass::run(Function &F,
                                              FunctionAnalysisManager &AM) {
+  // Avoid computing analyses for every function when the remarks are not
+  // requested, which is the common case.
+  if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, REMARK_PASS))
+    return PreservedAnalyses::all();
   auto &TLI = AM.getResult<TargetLibraryAnalysis>(F);
   runImpl(F, TLI);
   return PreservedAnalyses::all();

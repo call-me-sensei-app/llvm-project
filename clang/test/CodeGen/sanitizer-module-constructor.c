@@ -23,4 +23,4 @@ void h(void) { f(e); }
 
 // CHECK: Running pass: {{.*}}SanitizerPass
 // CHECK-NOT: Running pass: LoopSimplifyPass on {{.*}}san.module_ctor
-// CHECK: Running analysis: TargetLibraryAnalysis on {{.*}}san.module_ctor
+// CHECK: Running pass: AnnotationRemarksPass on {{.*}}san.module_ctor
