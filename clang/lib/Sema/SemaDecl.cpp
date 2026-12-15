@@ -2050,6 +2050,12 @@ static bool ShouldDiagnoseUnusedDecl(const LangOptions &LangOpts,
   if (D->isInvalidDecl())
     return false;
 
+  // Filter by kind before isReferenced() walks the redeclaration chain.
+  // In particular, checking every reopening of a namespace is quadratic.
+  if (!isa<VarDecl, TypedefNameDecl, LabelDecl>(D) ||
+      isa<ParmVarDecl, ImplicitParamDecl>(D))
+    return false;
+
   if (const auto *DD = dyn_cast<DecompositionDecl>(D)) {
     // For a decomposition declaration, warn if none of the bindings are
     // referenced, instead of if the variable itself is referenced (which
@@ -2091,10 +2097,6 @@ static bool ShouldDiagnoseUnusedDecl(const LangOptions &LangOpts,
 
   if (isa<TypedefNameDecl>(D))
     return true;
-
-  // White-list anything that isn't a local variable.
-  if (!isa<VarDecl>(D) || isa<ParmVarDecl>(D) || isa<ImplicitParamDecl>(D))
-    return false;
 
   // Types of valid local variables should be complete, so this should succeed.
   if (const VarDecl *VD = dyn_cast<VarDecl>(D)) {
@@ -2189,7 +2191,10 @@ void Sema::DiagnoseUnusedNestedTypedefs(const RecordDecl *D) {
 
 void Sema::DiagnoseUnusedNestedTypedefs(const RecordDecl *D,
                                         DiagReceiverTy DiagReceiver) {
-  if (D->isDependentType())
+  // Only typedefs in non-dependent local classes can be diagnosed by
+  // ShouldDiagnoseUnusedDecl. A nested class is local iff its parent is.
+  const auto *RD = dyn_cast<CXXRecordDecl>(D);
+  if (!RD || RD->isDependentType() || !RD->isLocalClass())
     return;
 
   for (auto *TmpD : D->decls()) {

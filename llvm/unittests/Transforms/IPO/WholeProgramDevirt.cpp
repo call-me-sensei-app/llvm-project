@@ -56,6 +56,12 @@ TEST(WholeProgramDevirt, findLowestOffset) {
   VT2.After.BytesUsed = {0xff, 1, 0, 0, 0};
   EXPECT_EQ(16ull, findLowestOffset(Targets, /*IsAfter=*/true, 16));
   EXPECT_EQ(64ull, findLowestOffset(Targets, /*IsAfter=*/true, 32));
+
+  // Bytes [1, 5) are free, but rounding that start up to byte 4 would
+  // overlap the value in byte 5.
+  VT1.After.BytesUsed = {0xff, 0, 0, 0, 0, 0xff};
+  VT2.After.BytesUsed.clear();
+  EXPECT_EQ(64ull, findLowestOffset(Targets, /*IsAfter=*/true, 32));
 }
 
 TEST(WholeProgramDevirt, setReturnValues) {

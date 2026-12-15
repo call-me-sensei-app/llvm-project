@@ -12,10 +12,10 @@
 // - Single implementation devirtualization: if a virtual call has a single
 //   possible callee, replace all calls with a direct call to that callee.
 // - Virtual constant propagation: if the virtual function's return type is an
-//   integer <=64 bits and all possible callees are readnone, for each class and
-//   each list of constant arguments: evaluate the function, store the return
-//   value alongside the virtual table, and rewrite each virtual call as a load
-//   from the virtual table.
+//   integer <=64 bits, float or double and all possible callees are readnone,
+//   for each class and each list of constant arguments evaluate the function,
+//   store the return value alongside the virtual table, and rewrite each
+//   virtual call as a load from the virtual table.
 // - Uniform return value optimization: if the conditions for virtual constant
 //   propagation hold and each function returns the same constant value, replace
 //   each virtual call with that constant.
@@ -96,6 +96,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSummaryIndexYAML.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ProfDataUtils.h"
 #include "llvm/ProfileData/InstrProf.h"
@@ -212,20 +213,19 @@ wholeprogramdevirt::findLowestOffset(ArrayRef<VirtualCallTarget> Targets,
         return (MinByte + I) * 8 + llvm::countr_zero(uint8_t(~BitsUsed));
     }
   } else {
-    // Find a free (Size/8) byte region in each member of Used.
-    // FIXME: see if alignment helps.
-    for (unsigned I = 0;; ++I) {
+    // Check aligned candidates only. Rounding up a free but unaligned
+    // region after the search could overlap an already allocated value.
+    uint64_t SizeBytes = divideCeil(Size, 8);
+    for (uint64_t I = alignTo(MinByte, SizeBytes) - MinByte;; I += SizeBytes) {
       for (auto &&B : Used) {
         unsigned Byte = 0;
-        while ((I + Byte) < B.size() && Byte < (Size / 8)) {
+        while ((I + Byte) < B.size() && Byte < SizeBytes) {
           if (B[I + Byte])
             goto NextI;
           ++Byte;
         }
       }
-      // Rounding up ensures the constant is always stored at address we
-      // can directly load from without misalignment.
-      return alignTo((MinByte + I) * 8, Size);
+      return (MinByte + I) * 8;
     NextI:;
     }
   }
@@ -446,10 +446,14 @@ private:
   CallSiteInfo &findCallSiteInfo(CallBase &CB);
 };
 
+static bool isSupportedVCPReturnType(Type *Ty) {
+  return (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) ||
+         Ty->isFloatTy() || Ty->isDoubleTy();
+}
+
 CallSiteInfo &VTableSlotInfo::findCallSiteInfo(CallBase &CB) {
   std::vector<uint64_t> Args;
-  auto *CBType = dyn_cast<IntegerType>(CB.getType());
-  if (!CBType || CBType->getBitWidth() > 64 || CB.arg_empty())
+  if (!isSupportedVCPReturnType(CB.getType()) || CB.arg_empty())
     return CSInfo;
   for (auto &&Arg : drop_begin(CB.args())) {
     auto *CI = dyn_cast<ConstantInt>(Arg);
@@ -1666,6 +1670,20 @@ bool DevirtModule::tryEvaluateFunctionsWithArgs(
     if (Fn->arg_size() != Args.size() + 1)
       return false;
 
+    // For floating point only propagate literal returns. Preserve the exact
+    // representation (including signed zeros and NaN payloads) without
+    // evaluating any FP operations in a different floating-point environment.
+    if (Fn->getReturnType()->isFloatingPointTy()) {
+      if (!Fn->hasExactDefinition())
+        return false;
+      auto *Ret = dyn_cast<ReturnInst>(&Fn->getEntryBlock().front());
+      auto *C = Ret ? dyn_cast<ConstantFP>(Ret->getReturnValue()) : nullptr;
+      if (!C)
+        return false;
+      Target.RetVal = C->getValueAPF().bitcastToAPInt().getZExtValue();
+      continue;
+    }
+
     Evaluator Eval(M.getDataLayout(), nullptr);
     SmallVector<Constant *, 2> EvalArgs;
     EvalArgs.push_back(
@@ -1693,9 +1711,12 @@ void DevirtModule::applyUniformRetValOpt(CallSiteInfo &CSInfo, StringRef FnName,
     if (!OptimizedCalls.insert(&Call.CB).second)
       continue;
     NumUniformRetVal++;
-    Call.replaceAndErase(
-        "uniform-ret-val", FnName, RemarksEnabled, OREGetter,
-        ConstantInt::get(cast<IntegerType>(Call.CB.getType()), TheRetVal));
+    Type *Ty = Call.CB.getType();
+    auto *BitsTy =
+        IntegerType::get(Ty->getContext(), Ty->getScalarSizeInBits());
+    Constant *Val = ConstantInt::get(BitsTy, TheRetVal);
+    Call.replaceAndErase("uniform-ret-val", FnName, RemarksEnabled, OREGetter,
+                         ConstantExpr::getBitCast(Val, Ty));
   }
   CSInfo.markDevirt();
 }
@@ -1808,7 +1829,11 @@ void DevirtModule::applyUniqueRetValOpt(CallSiteInfo &CSInfo, StringRef FnName,
     Value *Cmp =
         B.CreateICmp(IsOne ? ICmpInst::ICMP_EQ : ICmpInst::ICMP_NE, Call.VTable,
                      B.CreateBitCast(UniqueMemberAddr, Call.VTable->getType()));
-    Cmp = B.CreateZExt(Cmp, Call.CB.getType());
+    // A mismatched call signature is undefined, but must still produce
+    // well-typed IR even if the call declares a floating-point result.
+    Type *Ty = Call.CB.getType();
+    Cmp = B.CreateZExt(Cmp, B.getIntNTy(Ty->getScalarSizeInBits()));
+    Cmp = B.CreateBitCast(Cmp, Ty);
     NumUniqueRetVal++;
     Call.replaceAndErase("unique-ret-val", FnName, RemarksEnabled, OREGetter,
                          Cmp);
@@ -1874,10 +1899,10 @@ void DevirtModule::applyVirtualConstProp(CallSiteInfo &CSInfo, StringRef FnName,
   for (auto Call : CSInfo.CallSites) {
     if (!OptimizedCalls.insert(&Call.CB).second)
       continue;
-    auto *RetType = cast<IntegerType>(Call.CB.getType());
+    Type *RetType = Call.CB.getType();
     IRBuilder<> B(&Call.CB);
     Value *Addr = B.CreatePtrAddWithSExtOrTrunc(Call.VTable, Byte);
-    if (RetType->getBitWidth() == 1) {
+    if (RetType->isIntegerTy(1)) {
       Value *Bits = B.CreateLoad(Int8Ty, Addr);
       Value *BitsAndBit = B.CreateAnd(Bits, Bit);
       auto IsBitSet = B.CreateICmpNE(BitsAndBit, ConstantInt::get(Int8Ty, 0));
@@ -1897,17 +1922,21 @@ void DevirtModule::applyVirtualConstProp(CallSiteInfo &CSInfo, StringRef FnName,
 bool DevirtModule::tryVirtualConstProp(
     MutableArrayRef<VirtualCallTarget> TargetsForSlot, VTableSlotInfo &SlotInfo,
     WholeProgramDevirtResolution *Res, VTableSlot Slot) {
+  // Avoid computing memory effects for every implementation when no call
+  // has constant arguments suitable for virtual constant propagation.
+  if (SlotInfo.ConstCSInfo.empty())
+    return false;
+
   // TODO: Skip for now if the vtable symbol was an alias to a function,
   // need to evaluate whether it would be correct to analyze the aliasee
   // function for this optimization.
   auto *Fn = dyn_cast<Function>(TargetsForSlot[0].Fn);
   if (!Fn)
     return false;
-  // This only works if the function returns an integer.
-  auto *RetType = dyn_cast<IntegerType>(Fn->getReturnType());
-  if (!RetType)
+  Type *RetType = Fn->getReturnType();
+  if (!isSupportedVCPReturnType(RetType))
     return false;
-  unsigned BitWidth = RetType->getBitWidth();
+  unsigned BitWidth = RetType->getScalarSizeInBits();
 
   // TODO: Since we can evaluated these constants at compile-time, we can save
   // some space by calculating the smallest range of values that all these
@@ -1916,10 +1945,7 @@ bool DevirtModule::tryVirtualConstProp(
   // extension. For example, if we would store an i64, but we can see that all
   // the values fit into an i16, then we can store an i16 before/after the
   // vtable and at each callsite do a s/zext.
-  if (BitWidth > 64)
-    return false;
-
-  Align TypeAlignment = M.getDataLayout().getABIIntegerTypeAlignment(BitWidth);
+  Align TypeAlignment = M.getDataLayout().getABITypeAlign(RetType);
 
   // Make sure that each function is defined, does not access memory, takes at
   // least one argument, does not use its first argument (which we assume is
@@ -1946,16 +1972,24 @@ bool DevirtModule::tryVirtualConstProp(
         Fn->getReturnType() != RetType)
       return false;
 
-    // This only works if the integer size is at most the alignment of the
-    // vtable. If the table is underaligned, then we can't guarantee that the
-    // constant will always be aligned to the integer type alignment. For
-    // example, if the table is `align 1`, we can never guarantee that an i32
-    // stored before/after the vtable is 32-bit aligned without changing the
-    // alignment of the new global.
+    // The address point and the offset we allocate relative to it must
+    // both satisfy the ABI alignment of the load. The allocator aligns
+    // multi-byte slots to their storage size.
     GlobalVariable *GV = Target.TM->Bits->GV;
     Align TableAlignment = M.getDataLayout().getValueOrABITypeAlignment(
         GV->getAlign(), GV->getValueType());
-    if (TypeAlignment > TableAlignment)
+    if (TypeAlignment > TableAlignment ||
+        Target.TM->Offset % TypeAlignment.value() ||
+        divideCeil(BitWidth, 8) % TypeAlignment.value())
+      return false;
+
+    // GlobalSplit normally removes inrange restrictions on vtable address
+    // points. If it could not split this table, accessing the new bytes
+    // through such a pointer would be undefined.
+    if (any_of(GV->users(), [](const User *U) {
+          const auto *GEP = dyn_cast<GEPOperator>(U);
+          return GEP && GEP->getInRange();
+        }))
       return false;
   }
 
@@ -2010,12 +2044,7 @@ bool DevirtModule::tryVirtualConstProp(
       setAfterReturnValues(TargetsForSlot, AllocAfter, BitWidth, OffsetByte,
                            OffsetBit);
 
-    // In an earlier check we forbade constant propagation from operating on
-    // tables whose alignment is less than the alignment needed for loading
-    // the constant. Thus, the address we take the offset from will always be
-    // aligned to at least this integer alignment. Now, we need to ensure that
-    // the offset is also aligned to this integer alignment to ensure we always
-    // have an aligned load.
+    // The address point is sufficiently aligned. So must be the offset.
     assert(OffsetByte % TypeAlignment.value() == 0);
 
     if (RemarksEnabled || AreStatisticsEnabled())
