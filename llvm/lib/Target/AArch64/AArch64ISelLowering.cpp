@@ -5618,7 +5618,18 @@ SDValue AArch64TargetLowering::LowerVectorINT_TO_FP(SDValue Op,
       }
     }
 
-    if (IsTargetf32 && !IsTargetf16) {
+    // There is no double rounding if the input is exactly representable in
+    // the wider floating-point type, as only the final rounding is inexact.
+    auto IsExactInCastVT = [&]() {
+      unsigned Precision = APFloat::semanticsPrecision(
+          MVT::getFloatingPointVT(InVT.getScalarSizeInBits())
+              .getFltSemantics());
+      if (IsSigned)
+        return DAG.ComputeMaxSignificantBits(In) <= Precision + 1;
+      return DAG.computeKnownBits(In).countMaxActiveBits() <= Precision;
+    };
+
+    if (IsTargetf32 && !IsTargetf16 && !IsExactInCastVT()) {
       return !IsStrict ? DAG.UnrollVectorOp(Op.getNode()) : SDValue();
     }
 
