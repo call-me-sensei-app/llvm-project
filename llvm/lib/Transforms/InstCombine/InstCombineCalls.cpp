@@ -2039,6 +2039,32 @@ static Value *foldCmpIntrinsicOfExtended(IntrinsicInst *II,
   return Builder.CreateIntrinsic(II->getType(), NewIID, {X, Y});
 }
 
+/// Return true if the product of the floating-point constants \p C0 and
+/// \p C1 is known to be computed without rounding (or overflow), so that
+/// multiplying them first and adding a third value to the product gives the
+/// same result as a fused multiply-add of the three values.
+static bool isExactFPProduct(const Constant *C0, const Constant *C1) {
+  auto IsExact = [](const Constant *Elt0, const Constant *Elt1) {
+    auto *CFP0 = dyn_cast_or_null<ConstantFP>(Elt0);
+    auto *CFP1 = dyn_cast_or_null<ConstantFP>(Elt1);
+    if (!CFP0 || !CFP1)
+      return false;
+    APFloat Product = CFP0->getValueAPF();
+    return Product.multiply(CFP1->getValueAPF(),
+                            APFloat::rmNearestTiesToEven) == APFloat::opOK;
+  };
+
+  if (auto *VTy = dyn_cast<FixedVectorType>(C0->getType())) {
+    for (unsigned I = 0, E = VTy->getNumElements(); I != E; ++I)
+      if (!IsExact(C0->getAggregateElement(I), C1->getAggregateElement(I)))
+        return false;
+    return true;
+  }
+  if (C0->getType()->isVectorTy())
+    return IsExact(C0->getSplatValue(), C1->getSplatValue());
+  return IsExact(C0, C1);
+}
+
 /// CallInst simplification. This mostly only handles folding of intrinsic
 /// instructions. For normal calls, it allows visitCallBase to do the heavy
 /// lifting.
@@ -3286,12 +3312,21 @@ Instruction *InstCombinerImpl::visitCallInst(CallInst &CI) {
     break;
   }
   case Intrinsic::fmuladd: {
-    // Try to simplify the underlying FMul.
-    if (Value *V =
-            simplifyFMulInst(II->getArgOperand(0), II->getArgOperand(1),
-                             II->getFastMathFlags(), SQ.getWithInstruction(II)))
-      return BinaryOperator::CreateFAddFMF(V, II->getArgOperand(2),
-                                           II->getFastMathFlags());
+    // Try to simplify the underlying FMul. Folding the product of two
+    // constants rounds it, whereas a fused multiply-add only rounds the final
+    // result. Only fold a product that is exact: otherwise the value computed
+    // would depend on whether the operands of a contracted expression happen
+    // to be constant where the expression ends up, e.g. after inlining or
+    // interprocedural constant propagation. The simplifications that do not
+    // require rounding are applied below.
+    Value *Op0 = II->getArgOperand(0), *Op1 = II->getArgOperand(1);
+    auto *C0 = dyn_cast<Constant>(Op0);
+    auto *C1 = dyn_cast<Constant>(Op1);
+    if (!C0 || !C1 || isExactFPProduct(C0, C1))
+      if (Value *V = simplifyFMulInst(Op0, Op1, II->getFastMathFlags(),
+                                      SQ.getWithInstruction(II)))
+        return BinaryOperator::CreateFAddFMF(V, II->getArgOperand(2),
+                                             II->getFastMathFlags());
 
     [[fallthrough]];
   }

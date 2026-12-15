@@ -684,12 +684,53 @@ define <2 x double> @fma_nan_2(<2 x double> %b, <2 x double> %c) {
   ret <2 x double> %res
 }
 
+; The product of the constants would have to be rounded: folding it would give
+; a different result than a fused multiply-add.
 define <2 x double> @fmuladd_const_fmul(<2 x double> %b) {
 ; CHECK-LABEL: @fmuladd_const_fmul(
-; CHECK-NEXT:    [[RES:%.*]] = fadd nnan nsz <2 x double> [[B:%.*]], <double f0x3F8DB6C076AD949B, double f0x3FB75A405B6E6D69>
+; CHECK-NEXT:    [[RES:%.*]] = call nnan nsz <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double f0x4131233302898702, double f0x40C387800000D6C0>, <2 x double> <double 1.291820e-08, double 9.123000e-06>, <2 x double> [[B:%.*]])
 ; CHECK-NEXT:    ret <2 x double> [[RES]]
 ;
   %res = call nnan nsz <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 1123123.0099110012314, double 9999.0000001>, <2 x double> <double 0.0000000129182, double 0.000009123>, <2 x double> %b)
+  ret <2 x double> %res
+}
+
+define float @fmuladd_const_fmul_inexact(float %b) {
+; CHECK-LABEL: @fmuladd_const_fmul_inexact(
+; CHECK-NEXT:    [[RES:%.*]] = call float @llvm.fmuladd.f32(float 3.000000e+00, float 1.000000e-01, float [[B:%.*]])
+; CHECK-NEXT:    ret float [[RES]]
+;
+  %res = call float @llvm.fmuladd.f32(float 3.0, float 0x3FB99999A0000000, float %b)
+  ret float %res
+}
+
+; The product of the constants is exact: the fused and the unfused evaluations
+; give the same result.
+define float @fmuladd_const_fmul_exact(float %b) {
+; CHECK-LABEL: @fmuladd_const_fmul_exact(
+; CHECK-NEXT:    [[RES:%.*]] = fadd float [[B:%.*]], 1.350000e+01
+; CHECK-NEXT:    ret float [[RES]]
+;
+  %res = call float @llvm.fmuladd.f32(float 3.0, float 4.5, float %b)
+  ret float %res
+}
+
+define <2 x double> @fmuladd_const_fmul_exact_vec(<2 x double> %b) {
+; CHECK-LABEL: @fmuladd_const_fmul_exact_vec(
+; CHECK-NEXT:    [[RES:%.*]] = fadd <2 x double> [[B:%.*]], <double 2.000000e-01, double -1.500000e+00>
+; CHECK-NEXT:    ret <2 x double> [[RES]]
+;
+  %res = call <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 2.0, double -0.5>, <2 x double> <double 0.1, double 3.0>, <2 x double> %b)
+  ret <2 x double> %res
+}
+
+; One of the two products is not exact.
+define <2 x double> @fmuladd_const_fmul_inexact_elt(<2 x double> %b) {
+; CHECK-LABEL: @fmuladd_const_fmul_inexact_elt(
+; CHECK-NEXT:    [[RES:%.*]] = call <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 2.000000e+00, double 3.000000e+00>, <2 x double> splat (double 1.000000e-01), <2 x double> [[B:%.*]])
+; CHECK-NEXT:    ret <2 x double> [[RES]]
+;
+  %res = call <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 2.0, double 3.0>, <2 x double> <double 0.1, double 0.1>, <2 x double> %b)
   ret <2 x double> %res
 }
 
