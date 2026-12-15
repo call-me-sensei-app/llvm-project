@@ -539,8 +539,28 @@ void OutputSection::writeTo(Ctx &ctx, uint8_t *buf, parallel::TaskGroup &tg) {
 
   auto fn = [=, &ctx](size_t begin, size_t end) {
     size_t numSections = sections.size();
+    // Map in the pages of the output in 256 KiB blocks just before writing
+    // them, which is faster than faulting them in one by one, and if possible,
+    // release the blocks once they are written. The first and the last page of
+    // the range of this task may be shared with other tasks, but
+    // releaseWrittenRange() leaves partial pages alone.
+    constexpr size_t blockSize = 256 << 10;
+    FileOutputBuffer *outBuf = ctx.e.outputBuffer.get();
+    size_t rangeEnd =
+        buf - ctx.bufferStart +
+        (end == numSections ? size : sections[end]->outSecOff);
+    size_t populatedTo = buf - ctx.bufferStart + sections[begin]->outSecOff;
+    size_t releaseFrom = populatedTo;
     for (size_t i = begin; i != end; ++i) {
       InputSection *isec = sections[i];
+      size_t writtenTo =
+          buf - ctx.bufferStart + isec->outSecOff + isec->getSize();
+      if (outBuf && writtenTo > populatedTo) {
+        size_t populateTo = std::min(alignTo(writtenTo, blockSize), rangeEnd);
+        outBuf->populateRange(populatedTo, populateTo - populatedTo);
+        populatedTo = populateTo;
+      }
+
       if (auto *s = dyn_cast<SyntheticSection>(isec))
         s->writeTo(buf + isec->outSecOff);
       else
@@ -565,6 +585,15 @@ void OutputSection::writeTo(Ctx &ctx, uint8_t *buf, parallel::TaskGroup &tg) {
           nopInstrFill(ctx, start, end - start);
         } else
           fill(start, end - start, filler);
+      }
+
+      if (ctx.releaseWrittenOutput && outBuf) {
+        size_t releaseTo =
+            i + 1 == end ? writtenTo : alignDown(writtenTo, blockSize);
+        if (releaseTo > releaseFrom) {
+          outBuf->releaseWrittenRange(releaseFrom, releaseTo - releaseFrom);
+          releaseFrom = releaseTo;
+        }
       }
     }
   };

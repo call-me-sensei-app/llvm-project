@@ -398,6 +398,10 @@ void ConcatOutputSection::finalizeFlags(InputSection *input) {
 
 ConcatOutputSection *
 ConcatOutputSection::getOrCreateForInput(const InputSection *isec) {
+  // All subsections of an input section have the same output section.
+  ConcatOutputSection *&cached = isec->section.concatOutputSection;
+  if (cached)
+    return cached;
   NamePair names = maybeRenameSection({isec->getSegName(), isec->getName()});
   ConcatOutputSection *&osec = concatOutputSections[names];
   if (!osec) {
@@ -408,6 +412,7 @@ ConcatOutputSection::getOrCreateForInput(const InputSection *isec) {
     else
       osec = make<ConcatOutputSection>(names.second);
   }
+  cached = osec;
   return osec;
 }
 

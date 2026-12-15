@@ -155,6 +155,45 @@ TEST(FileOutputBuffer, Test) {
   ASSERT_EQ(File6Size, 0ULL);
   ASSERT_NO_ERROR(fs::remove(File6.str()));
 
+  // TEST 7: Populating ranges before writing them and releasing them
+  // afterwards keeps their contents.
+  SmallString<128> File7(TestDirectory);
+  File7.append("/file7");
+  const size_t File7Size = 1 << 20;
+  {
+    Expected<std::unique_ptr<FileOutputBuffer>> BufferOrErr =
+        FileOutputBuffer::create(File7, File7Size);
+    ASSERT_NO_ERROR(errorToErrorCode(BufferOrErr.takeError()));
+    std::unique_ptr<FileOutputBuffer> &Buffer = *BufferOrErr;
+    uint8_t *Start = Buffer->getBufferStart();
+    Buffer->populateRange(0, 12345);
+    Buffer->populateRange(12345, File7Size - 12345);
+    Buffer->populateRange(File7Size, 0);
+    for (size_t I = 0; I != File7Size; ++I)
+      Start[I] = I % 251;
+    // Release unaligned ranges, a range covering the whole buffer, and an
+    // empty one.
+    Buffer->releaseWrittenRange(0, 12345);
+    Buffer->releaseWrittenRange(12345, 300000);
+    Buffer->releaseWrittenRange(0, File7Size);
+    Buffer->releaseWrittenRange(File7Size, 0);
+    // Released ranges remain accessible.
+    for (size_t I = 0; I != File7Size; I += 4096)
+      ASSERT_EQ(Start[I], I % 251);
+    Start[100] = 0;
+    ASSERT_NO_ERROR(errorToErrorCode(Buffer->commit()));
+  }
+  {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> MBOrErr =
+        MemoryBuffer::getFile(File7);
+    ASSERT_NO_ERROR(MBOrErr.getError());
+    StringRef Data = (*MBOrErr)->getBuffer();
+    ASSERT_EQ(Data.size(), File7Size);
+    for (size_t I = 0; I != File7Size; ++I)
+      ASSERT_EQ((uint8_t)Data[I], I == 100 ? 0 : I % 251);
+  }
+  ASSERT_NO_ERROR(fs::remove(File7.str()));
+
   // Clean up.
   ASSERT_NO_ERROR(fs::remove(TestDirectory.str()));
 }

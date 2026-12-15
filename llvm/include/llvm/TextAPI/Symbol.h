@@ -171,7 +171,9 @@ public:
 
 private:
   StringRef Name;
-  TargetList Targets;
+  // Symbols in Apple SDK .tbd files commonly list 6 to 8 targets. Store that
+  // many inline, so that a symbol takes a single allocation.
+  SmallVector<Target, 8> Targets;
   EncodeKind Kind;
   SymbolFlags Flags;
 };

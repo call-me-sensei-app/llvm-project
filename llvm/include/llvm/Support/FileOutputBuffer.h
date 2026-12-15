@@ -77,6 +77,20 @@ public:
   /// but keeps the memory mapping alive.
   virtual void discard() {}
 
+  /// Indicates that the bytes in [Offset, Offset + Size) are about to be
+  /// written. For an on-disk buffer, this lets the OS map in the pages of the
+  /// range at once, which is faster than faulting them in one by one.
+  virtual void populateRange(size_t Offset, size_t Size) {}
+
+  /// Indicates that the bytes in [Offset, Offset + Size) have been written and
+  /// will not be accessed again soon. For an on-disk buffer, this lets the OS
+  /// write the pages back to the file in the background and stop keeping them
+  /// resident in the process, which lowers the peak memory usage of writing
+  /// large files. Pages that the range covers only partially are not affected.
+  /// The contents are preserved: accessing them later is valid, but may be
+  /// slow.
+  virtual void releaseWrittenRange(size_t Offset, size_t Size) {}
+
 protected:
   FileOutputBuffer(StringRef Path) : FinalPath(Path) {}
 

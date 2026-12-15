@@ -1015,8 +1015,7 @@ void Scanner::scan_ns_uri_char() {
     if ((*Current == '%' && Current + 2 < End &&
          is_ns_hex_digit(*(Current + 1)) && is_ns_hex_digit(*(Current + 2))) ||
         is_ns_word_char(*Current) ||
-        StringRef(Current, 1).find_first_of("#;/?:@&=+$,_.!~*'()[]") !=
-            StringRef::npos) {
+        StringRef("#;/?:@&=+$,_.!~*'()[]").contains(*Current)) {
       ++Current;
       ++Column;
     } else {
@@ -1060,9 +1059,18 @@ bool Scanner::isBlankOrBreak(StringRef::iterator Position) {
 bool Scanner::isPlainSafeNonBlank(StringRef::iterator Position) {
   if (Position == End || isBlankOrBreak(Position))
     return false;
-  if (FlowLevel &&
-      StringRef(Position, 1).find_first_of(",[]{}") != StringRef::npos)
-    return false;
+  // This is called for every character of a plain scalar, so avoid
+  // StringRef::find_first_of, which builds a lookup table on each call.
+  if (FlowLevel) {
+    switch (*Position) {
+    case ',':
+    case '[':
+    case ']':
+    case '{':
+    case '}':
+      return false;
+    }
+  }
   return true;
 }
 

@@ -13,6 +13,7 @@
 #include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Memory.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <system_error>
@@ -21,6 +22,10 @@
 #include <unistd.h>
 #else
 #include <io.h>
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 using namespace llvm;
@@ -64,6 +69,45 @@ public:
     // Delete the temp file if it still was open, but keeping the mapping
     // active.
     consumeError(Temp.discard());
+  }
+
+  void populateRange(size_t Offset, size_t Size) override {
+    assert(Offset <= Buffer.size() && Size <= Buffer.size() - Offset);
+    uintptr_t PageSize = fs::mapped_file_region::alignment();
+    uintptr_t Start = reinterpret_cast<uintptr_t>(Buffer.data());
+    uintptr_t Begin = alignDown(Start + Offset, PageSize);
+    uintptr_t End = alignTo(Start + Offset + Size, PageSize);
+    if (Begin >= End)
+      return;
+#if defined(__APPLE__)
+    // On Darwin, MADV_WILLNEED maps in the pages of a file mapping.
+    ::madvise(reinterpret_cast<void *>(Begin), End - Begin, MADV_WILLNEED);
+#elif defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    ::madvise(reinterpret_cast<void *>(Begin), End - Begin,
+              MADV_POPULATE_WRITE);
+#endif
+  }
+
+  void releaseWrittenRange(size_t Offset, size_t Size) override {
+    assert(Offset <= Buffer.size() && Size <= Buffer.size() - Offset);
+    // Only whole pages can be released.
+    uintptr_t PageSize = fs::mapped_file_region::alignment();
+    uintptr_t Start = reinterpret_cast<uintptr_t>(Buffer.data());
+    uintptr_t Begin = alignTo(Start + Offset, PageSize);
+    uintptr_t End = alignDown(Start + Offset + Size, PageSize);
+    if (Begin >= End)
+      return;
+#if defined(__APPLE__)
+    // MS_INVALIDATE drops the pages of a shared file mapping from the process,
+    // and MS_ASYNC schedules writing them back without waiting for it.
+    // (MADV_DONTNEED keeps the pages resident on Darwin.)
+    ::msync(reinterpret_cast<void *>(Begin), End - Begin,
+            MS_ASYNC | MS_INVALIDATE);
+#elif defined(__linux__)
+    // For a shared file mapping, MADV_DONTNEED unmaps the pages. Later
+    // accesses see the up-to-date contents of the file, including our writes.
+    ::madvise(reinterpret_cast<void *>(Begin), End - Begin, MADV_DONTNEED);
+#endif
   }
 
 private:
