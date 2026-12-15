@@ -910,6 +910,9 @@ struct DSEState {
   // the function returns.
   DenseMap<const Value *, bool> InvisibleToCallerAfterRet;
   DenseMap<const Value *, uint64_t> InvisibleToCallerAfterRetBounded;
+  // Keep track of the sizes of underlying objects, which are queried for many
+  // pairs of stores to the same object.
+  DenseMap<const Value *, std::optional<TypeSize>> UnderlyingObjectSizes;
   // Keep track of blocks with throwing instructions not modeled in MemorySSA.
   SmallPtrSet<BasicBlock *, 16> ThrowingBlocks;
   // Keep track of blocks containing fallthrough `@llvm.coro.end.*` intrinsics.
@@ -944,6 +947,9 @@ struct DSEState {
 
   LocationSize strengthenLocationSize(const Instruction *I,
                                       LocationSize Size) const;
+
+  /// Return the size of the underlying object \p UO, if known.
+  std::optional<TypeSize> getUnderlyingObjectSize(const Value *UO);
 
   /// Return 'OW_Complete' if a store to the 'KillingLoc' location (by \p
   /// KillingI instruction) completely overwrites a store to the 'DeadLoc'
@@ -1184,6 +1190,16 @@ LocationSize DSEState::strengthenLocationSize(const Instruction *I,
   return Size;
 }
 
+std::optional<TypeSize> DSEState::getUnderlyingObjectSize(const Value *UO) {
+  // Underlying objects are not erased before DSE finishes (see
+  // deleteDeadInstruction), so they cannot be replaced by new values at the
+  // same address while cached.
+  auto [It, Inserted] = UnderlyingObjectSizes.try_emplace(UO);
+  if (Inserted)
+    It->second = getPointerSize(UO, DL, TLI, &F);
+  return It->second;
+}
+
 OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
                                       const Instruction *DeadI,
                                       const MemoryLocation &KillingLoc,
@@ -1207,7 +1223,7 @@ OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
   if (DeadUndObj == KillingUndObj && KillingLocSize.isPrecise() &&
       isIdentifiedObject(KillingUndObj)) {
     std::optional<TypeSize> KillingUndObjSize =
-        getPointerSize(KillingUndObj, DL, TLI, &F);
+        getUnderlyingObjectSize(KillingUndObj);
     if (KillingUndObjSize && *KillingUndObjSize == KillingLocSize.getValue())
       return OW_Complete;
   }
