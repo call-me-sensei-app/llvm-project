@@ -203,10 +203,16 @@ bool TULocalDevirt::devirtualize(const VirtualCall &Call,
 
   Function &Caller = *CB.getFunction();
   unsigned MaxTargets = getIPOOptions(M).tu_local_devirt_max_targets;
-  if (Targets.size() > 1 &&
-      (Targets.size() > MaxTargets || Caller.hasOptSize() ||
-       !isa<Instruction>(Call.VTable)))
-    return false;
+  if (Targets.size() > 1) {
+    if (Targets.size() > MaxTargets || Caller.hasOptSize() ||
+        !isa<Instruction>(Call.VTable))
+      return false;
+    // The virtual table pointer is compared against the address points.
+    for (const CallTarget &T : Targets)
+      for (const Constant *AddrPoint : T.AddressPoints)
+        if (AddrPoint->getType() != Call.VTable->getType())
+          return false;
+  }
 
   OptimizationRemarkEmitter ORE(&Caller);
   ORE.emit([&]() {

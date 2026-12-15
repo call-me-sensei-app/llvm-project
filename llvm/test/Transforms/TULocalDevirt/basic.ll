@@ -24,6 +24,10 @@ target datalayout = "e-p:64:64"
 @vt.m4 = internal constant { [3 x ptr] } { [3 x ptr] [ptr null, ptr null, ptr @m4] }, !type !5
 @vt.m5 = internal constant { [3 x ptr] } { [3 x ptr] [ptr null, ptr null, ptr @m5] }, !type !5
 
+; Virtual tables in another address space than the virtual table pointer.
+@vt.as1.a = internal addrspace(1) constant { [3 x ptr] } { [3 x ptr] [ptr null, ptr null, ptr @d1.f] }, !type !8
+@vt.as1.b = internal addrspace(1) constant { [3 x ptr] } { [3 x ptr] [ptr null, ptr null, ptr @d2.f] }, !type !8
+
 declare void @__cxa_pure_virtual()
 declare i32 @d1.f(ptr)
 declare i32 @d2.f(ptr)
@@ -303,6 +307,31 @@ define i32 @musttail_f(ptr %obj) {
   ret i32 %r
 }
 
+; The virtual table pointer cannot be compared against address points in
+; another address space.
+define i32 @call_other_addrspace(ptr %obj) {
+; CHECK-LABEL: define i32 @call_other_addrspace(
+; CHECK-SAME: ptr [[OBJ:%.*]]) {
+; CHECK-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[OBJ]], align 8
+; CHECK-NEXT:    [[FPTR:%.*]] = load ptr, ptr [[VTABLE]], align 8
+; CHECK-NEXT:    [[R:%.*]] = call i32 [[FPTR]](ptr [[OBJ]])
+; CHECK-NEXT:    ret i32 [[R]]
+;
+; MAX1-LABEL: define i32 @call_other_addrspace(
+; MAX1-SAME: ptr [[OBJ:%.*]]) {
+; MAX1-NEXT:    [[VTABLE:%.*]] = load ptr, ptr [[OBJ]], align 8
+; MAX1-NEXT:    [[FPTR:%.*]] = load ptr, ptr [[VTABLE]], align 8
+; MAX1-NEXT:    [[R:%.*]] = call i32 [[FPTR]](ptr [[OBJ]])
+; MAX1-NEXT:    ret i32 [[R]]
+;
+  %vtable = load ptr, ptr %obj
+  %p = call i1 @llvm.type.test(ptr %vtable, metadata !9)
+  call void @llvm.assume(i1 %p)
+  %fptr = load ptr, ptr %vtable
+  %r = call i32 %fptr(ptr %obj)
+  ret i32 %r
+}
+
 declare i1 @llvm.type.test(ptr, metadata)
 declare void @llvm.assume(i1)
 
@@ -314,3 +343,5 @@ declare void @llvm.assume(i1)
 !5 = !{i64 16, !7}
 !6 = distinct !{}
 !7 = distinct !{}
+!8 = !{i64 16, !9}
+!9 = distinct !{}

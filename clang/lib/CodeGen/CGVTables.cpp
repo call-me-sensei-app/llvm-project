@@ -1391,9 +1391,10 @@ bool CodeGenModule::shouldEmitTULocalDevirtMD(const CXXRecordDecl *RD) {
       CGO.DisableLLVMPasses || CGO.PrepareForLTO || CGO.PrepareForThinLTO ||
       CGO.LTOUnit || CGO.WholeProgramVTables || CGO.DevirtualizeSpeculatively)
     return false;
-  if (!getTarget().getCXXABI().isItaniumFamily() ||
-      getLangOpts().RelativeCXXABIVTables || getLangOpts().AppleKext ||
-      getLangOpts().OpenMPIsTargetDevice || CGO.PointerAuth.CXXVTablePointers ||
+  const LangOptions &LO = getLangOpts();
+  if (!getTarget().getCXXABI().isItaniumFamily() || LO.RelativeCXXABIVTables ||
+      LO.AppleKext || LO.OpenMPIsTargetDevice || LO.CUDAIsDevice ||
+      LO.SYCLIsDevice || CGO.PointerAuth.CXXVTablePointers ||
       CGO.PointerAuth.CXXVirtualFunctionPointers)
     return false;
   // Only records that are not externally visible are guaranteed to have all
