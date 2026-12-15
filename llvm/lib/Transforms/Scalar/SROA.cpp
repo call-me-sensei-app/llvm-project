@@ -5605,14 +5605,70 @@ bool SROA::presplitLoadsAndStores(AllocaInst &AI, AllocaSlices &AS) {
 ///
 /// As such, we only apply this transformation after memcpyopt has run. We gate
 /// this transformation by the "AggregateToVector" pass option.
+static std::optional<uint64_t>
+getTightlyPackedScalarAggregateSize(Type *Ty, const DataLayout &DL) {
+  if (Ty->isIntegerTy() || Ty->isFloatingPointTy()) {
+    if (!DL.typeSizeEqualsStoreSize(Ty))
+      return std::nullopt;
+    TypeSize Sz = DL.getTypeStoreSize(Ty);
+    if (Sz.isScalable())
+      return std::nullopt;
+    return Sz.getFixedValue();
+  }
+  if (auto *STy = dyn_cast<StructType>(Ty)) {
+    uint64_t Total = 0;
+    for (Type *Elt : STy->elements()) {
+      auto EltSz = getTightlyPackedScalarAggregateSize(Elt, DL);
+      if (!EltSz)
+        return std::nullopt;
+      Total += *EltSz;
+    }
+    return Total;
+  }
+  if (auto *ATy = dyn_cast<ArrayType>(Ty)) {
+    auto EltSz = getTightlyPackedScalarAggregateSize(ATy->getElementType(), DL);
+    if (!EltSz)
+      return std::nullopt;
+    return *EltSz * ATy->getNumElements();
+  }
+  return std::nullopt;
+}
+
 static FixedVectorType *tryCanonicalizeStructToVector(StructType *STy,
                                                       Partition &P,
                                                       const DataLayout &DL) {
   unsigned NumElts = STy->getNumElements();
+  if (NumElts == 0)
+    return nullptr;
+
+  auto AllSlicesIgnorableOrMemIntrinsic = [&]() {
+    auto IsIgnorableOrMemIntrinsicSlice = [](const Slice &S) {
+      if (S.isDead())
+        return true;
+      auto *U = S.getUse();
+      return !U || isa<LifetimeIntrinsic, MemIntrinsic>(U->getUser());
+    };
+    return all_of(P, IsIgnorableOrMemIntrinsicSlice) &&
+           all_of(P.splitSliceTails(), [&](const Slice *S) {
+             return IsIgnorableOrMemIntrinsicSlice(*S);
+           });
+  };
 
   Type *EltTy = STy->getElementType(0);
-  if (!llvm::all_equal(STy->elements()))
+  if (!llvm::all_equal(STy->elements())) {
+    // Tightly-packed non-homogeneous 16-byte scalar-only structs (e.g.
+    // {i64, i32, i32}) that are accessed exclusively via memcpy/memmove/memset
+    // and lifetime intrinsics (such as temporary swap buffers in std::sort) can
+    // be promoted as <16 x i8>, avoiding stack spills on 128-bit vector targets.
+    TypeSize StructSize = DL.getStructLayout(STy)->getSizeInBytes();
+    if (!StructSize.isScalable() && StructSize.getFixedValue() == 16 &&
+        P.size() == 16) {
+      auto PackedSz = getTightlyPackedScalarAggregateSize(STy, DL);
+      if (PackedSz && *PackedSz == 16 && AllSlicesIgnorableOrMemIntrinsic())
+        return FixedVectorType::get(Type::getInt8Ty(STy->getContext()), 16);
+    }
     return nullptr;
+  }
 
   bool IsIntegralPointerTy =
       EltTy->isPointerTy() && !DL.isNonIntegralPointerType(EltTy);
@@ -5635,20 +5691,8 @@ static FixedVectorType *tryCanonicalizeStructToVector(StructType *STy,
   if (StructSize != VectorSize)
     return nullptr;
 
-  auto IsIgnorableOrMemIntrinsicSlice = [](const Slice &S) {
-    if (S.isDead())
-      return true;
-    auto *U = S.getUse();
-    return !U || isa<LifetimeIntrinsic, MemIntrinsic>(U->getUser());
-  };
-
-  for (const Slice &S : P)
-    if (!IsIgnorableOrMemIntrinsicSlice(S))
-      return nullptr;
-
-  for (const Slice *S : P.splitSliceTails())
-    if (!IsIgnorableOrMemIntrinsicSlice(*S))
-      return nullptr;
+  if (!AllSlicesIgnorableOrMemIntrinsic())
+    return nullptr;
 
   return VTy;
 }

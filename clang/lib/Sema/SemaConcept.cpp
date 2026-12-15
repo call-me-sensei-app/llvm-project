@@ -410,6 +410,12 @@ public:
     return inherited::TraverseType(E->getType());
   }
 
+  bool TraverseType(QualType T, bool TraverseQualifier = true) {
+    if (!T.isNull() && !T->isInstantiationDependentType())
+      return true;
+    return inherited::TraverseType(T, TraverseQualifier);
+  }
+
   bool TraverseTypeLoc(TypeLoc TL, bool TraverseQualifier = true) {
     // We don't care about TypeLocs. So traverse Types instead.
     return TraverseType(TL.getType().getCanonicalType(), TraverseQualifier);
@@ -522,14 +528,13 @@ public:
           SemaRef.Context.getCanonicalTemplateArgument(ArgLoc.getArgument());
       // We don't want sugars to impede the profile of cache.
       UsedTemplateArgs.push_back(Canonical);
-      TraverseTemplateArgument(Canonical);
+      if (Canonical.getKind() != TemplateArgument::Type ||
+          Canonical.getAsType()->isInstantiationDependentType())
+        TraverseTemplateArgument(Canonical);
     }
 
-    for (auto &Used : UsedTemplateArgs) {
-      llvm::FoldingSetNodeID R;
-      Used.Profile(R, SemaRef.Context);
-      ID.AddNodeID(R);
-    }
+    for (auto &Used : UsedTemplateArgs)
+      Used.Profile(ID, SemaRef.Context);
   }
 };
 } // namespace

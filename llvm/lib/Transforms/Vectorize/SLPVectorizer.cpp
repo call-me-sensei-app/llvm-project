@@ -32160,6 +32160,7 @@ std::optional<bool> SLPVectorizerPass::vectorizeStoreChainImpl(
   const unsigned Sz = R.getVectorElementSize(Chain[0]);
   unsigned VF = Chain.size();
 
+  const bool AllowVec3 = (VF == 3 && MinVF == 3);
   if (!has_single_bit(Sz) ||
       !hasFullVectorsOrPowerOf2(
           *TTI, cast<StoreInst>(Chain.front())->getValueOperand()->getType(),
@@ -32167,7 +32168,8 @@ std::optional<bool> SLPVectorizerPass::vectorizeStoreChainImpl(
       VF < 2 || VF < MinVF) {
     // Check if vectorizing with a non-power-of-2 VF should be considered; see
     // isAllowedNonPowerOf2VF for supported widths.
-    if (!Opts->slp_vectorize_non_power_of_2 || (VF < MinVF && VF + 1 != MinVF))
+    if (!AllowVec3 && (!Opts->slp_vectorize_non_power_of_2 ||
+                       (VF < MinVF && VF + 1 != MinVF)))
       return false;
   }
 
@@ -32187,7 +32189,7 @@ std::optional<bool> SLPVectorizerPass::vectorizeStoreChainImpl(
         hasFullVectorsOrPowerOf2(*TTI, ValOps.front()->getType(), ValOps.size(),
                                  Opts->slp_revec) ||
         isAllowedNonPowerOf2VF(ValOps.size(),
-                               Opts->slp_vectorize_non_power_of_2);
+                               Opts->slp_vectorize_non_power_of_2 || AllowVec3);
     if ((!IsAllowedSize && S && S.getOpcode() != Instruction::Load &&
          (!S.getMainOp()->isSafeToRemove() ||
           any_of(ValOps.getArrayRef(),
@@ -32349,8 +32351,17 @@ public:
   std::optional<unsigned> getCurrentVF() const;
   /// Return the maximum VF for the context
   unsigned getMaxVF() const { return MaxVF; }
+  /// Return the register-width maximum VF for the context
+  unsigned getMaxRegVF() const { return MaxRegVF; }
+  /// Return the store operands in the chain
+  ArrayRef<Value *> getOperands() const { return Operands; }
   /// Return the stride of the context
   unsigned getStride() const { return Stride; }
+  /// Mark a sub-range as vectorized externally (e.g. 3+3 split).
+  void markSliceVectorized(unsigned StartIdx, unsigned Length) {
+    unsigned Dummy1 = 0, Dummy2 = End;
+    markRangeVectorized(StartIdx, Length, Dummy1, Dummy2);
+  }
   /// Attempt to vectorize Operands for the given VF
   /// Returns false if no more attempts should be made for the context
   bool vectorizeOneVF(const TargetTransformInfo &TTI, unsigned VF,
@@ -33030,6 +33041,77 @@ bool SLPVectorizerPass::vectorizeStores(
                          const std::unique_ptr<StoreChainContext> &B) {
                         return A && (!B || A->getStride() < B->getStride());
                       });
+
+    // For 6-element contiguous store chains on 4-wide vector registers (common
+    // in 3D geometry such as {pos.xyz, normal.xyz}), compare a natural 3+3
+    // split against all greedy 4-wide splits and pick 3+3 when strictly cheaper.
+    auto PriceSlice = [&](ArrayRef<Value *> Slice,
+                          bool RequireDeepTree = false) -> InstructionCost {
+      R.buildTree(Slice);
+      if (R.isTreeTinyAndNotFullyVectorizable())
+        return InstructionCost::getInvalid();
+      if (R.isProfitableToReorder()) {
+        R.reorderTopToBottom();
+        R.reorderBottomToTop();
+      }
+      R.transformNodes();
+      if (RequireDeepTree && R.getTreeSizeExcludingGathers() < 3)
+        return InstructionCost::getInvalid();
+      R.computeMinimumValueSizes();
+      InstructionCost TreeCost = R.calculateTreeCostAndTrimNonProfitable();
+      R.buildExternalUses();
+      return R.getTreeCost(TreeCost);
+    };
+    const int Thresh = -R.getCostThreshold();
+    auto ProfitableOrZero = [&](InstructionCost C) -> InstructionCost {
+      return (C.isValid() && C < Thresh) ? C : InstructionCost(0);
+    };
+    for (auto &CtxPtr : AllContexts) {
+      if (!CtxPtr)
+        break;
+      if (CtxPtr->getStride() != 1 || CtxPtr->getOperands().size() != 6 ||
+          CtxPtr->getMaxRegVF() != 4)
+        continue;
+      auto *FirstSI = dyn_cast<StoreInst>(CtxPtr->getOperands().front());
+      if (!FirstSI || !FirstSI->getValueOperand()->getType()->isFloatingPointTy())
+        continue;
+      ArrayRef<Value *> Ops = CtxPtr->getOperands();
+      if (any_of(Ops, [&](Value *V) { return VectorizedStores.contains(V); }))
+        continue;
+      InstructionCost Cost3a = PriceSlice(Ops.slice(0, 3), /*RequireDeepTree=*/true);
+      if (!Cost3a.isValid() || Cost3a >= Thresh)
+        continue;
+      InstructionCost Cost3b = PriceSlice(Ops.slice(3, 3), /*RequireDeepTree=*/true);
+      if (!Cost3b.isValid() || Cost3b >= Thresh)
+        continue;
+      InstructionCost Split42 = ProfitableOrZero(PriceSlice(Ops.slice(0, 4))) +
+                                ProfitableOrZero(PriceSlice(Ops.slice(4, 2)));
+      InstructionCost Split141 = ProfitableOrZero(PriceSlice(Ops.slice(1, 4)));
+      InstructionCost Split24 = ProfitableOrZero(PriceSlice(Ops.slice(0, 2))) +
+                                ProfitableOrZero(PriceSlice(Ops.slice(2, 4)));
+      InstructionCost Best4 = std::min({Split42, Split141, Split24});
+      if (Cost3a + Cost3b < Best4) {
+        unsigned SzA = 0, SzB = 0;
+        bool VecA = vectorizeStoreChain(Ops.slice(0, 3), R, 0, 3, SzA)
+                        .value_or(false);
+        if (VecA) {
+          VectorizedStores.insert_range(Ops.slice(0, 3));
+          CtxPtr->markSliceVectorized(0, 3);
+          Changed = true;
+          ++NumStoreChains;
+          NumVectorizedStores += 3;
+        }
+        bool VecB = vectorizeStoreChain(Ops.slice(3, 3), R, 3, 3, SzB)
+                        .value_or(false);
+        if (VecB) {
+          VectorizedStores.insert_range(Ops.slice(3, 3));
+          CtxPtr->markSliceVectorized(3, 3);
+          Changed = true;
+          ++NumStoreChains;
+          NumVectorizedStores += 3;
+        }
+      }
+    }
 
     for (unsigned LimitVF = GlobalMaxVF; LimitVF > 0;
          LimitVF = bit_ceil(LimitVF) / 2) {

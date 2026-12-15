@@ -49,6 +49,9 @@
 
 #if LLVM_IS_X86
 #include <nmmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__) &&                           \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
 #endif
 
 using namespace clang;
@@ -2000,6 +2003,31 @@ static const char *fastParseASCIIIdentifier(const char *CurPtr,
 #if LLVM_IS_X86
   if (LLVM_LIKELY(LLVM_CPU_SUPPORTS_SSE42))
     return fastParseASCIIIdentifierSSE42(CurPtr, BufferEnd);
+#elif defined(__ARM_NEON) && defined(__aarch64__) &&                           \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  const uint8x16_t Bit20 = vdupq_n_u8(0x20);
+  const uint8x16_t LowerA = vdupq_n_u8('a');
+  const uint8x16_t NumAlpha = vdupq_n_u8(26);
+  const uint8x16_t Zero = vdupq_n_u8('0');
+  const uint8x16_t NumDigit = vdupq_n_u8(10);
+  const uint8x16_t Underscore = vdupq_n_u8('_');
+
+  while (LLVM_LIKELY(BufferEnd - CurPtr >= 16)) {
+    uint8x16_t V = vld1q_u8(reinterpret_cast<const uint8_t *>(CurPtr));
+    uint8x16_t Lower = vorrq_u8(V, Bit20);
+    uint8x16_t IsAlpha = vcltq_u8(vsubq_u8(Lower, LowerA), NumAlpha);
+    uint8x16_t IsDigit = vcltq_u8(vsubq_u8(V, Zero), NumDigit);
+    uint8x16_t IsUnder = vceqq_u8(V, Underscore);
+    uint8x16_t Invalid =
+        vmvnq_u8(vorrq_u8(vorrq_u8(IsAlpha, IsDigit), IsUnder));
+    uint64_t Mask = vget_lane_u64(
+        vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(Invalid), 4)), 0);
+    if (Mask == 0) {
+      CurPtr += 16;
+      continue;
+    }
+    return CurPtr + (llvm::countr_zero(Mask) >> 2);
+  }
 #endif
   return fastParseASCIIIdentifierScalar(CurPtr);
 }
@@ -2685,6 +2713,31 @@ bool Lexer::SkipLineComment(Token &Result, const char *CurPtr) {
 
   char C;
   while (true) {
+#if defined(__ARM_NEON) && defined(__aarch64__) &&                             \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint8x16_t Zero = vdupq_n_u8(0);
+    const uint8x16_t LF = vdupq_n_u8('\n');
+    const uint8x16_t CR = vdupq_n_u8('\r');
+    const uint8x16_t HighBit = vdupq_n_u8(0x80);
+    while (CurPtr + 16 <= BufferEnd) {
+      uint8x16_t V = vld1q_u8(reinterpret_cast<const uint8_t *>(CurPtr));
+      uint8x16_t Stop = vorrq_u8(vorrq_u8(vcgeq_u8(V, HighBit), vceqq_u8(V, Zero)),
+                                 vorrq_u8(vceqq_u8(V, LF), vceqq_u8(V, CR)));
+      uint64_t Mask = vget_lane_u64(
+          vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(Stop), 4)), 0);
+      if (Mask == 0) {
+        CurPtr += 16;
+        UnicodeDecodingAlreadyDiagnosed = false;
+        continue;
+      }
+      unsigned Offset = llvm::countr_zero(Mask) >> 2;
+      if (Offset > 0) {
+        CurPtr += Offset;
+        UnicodeDecodingAlreadyDiagnosed = false;
+      }
+      break;
+    }
+#endif
     C = *CurPtr;
     // Skip over characters in the fast loop.
     while (isASCII(C) && C != 0 &&   // Potentially EOF.
@@ -3030,6 +3083,22 @@ bool Lexer::SkipBlockComment(Token &Result, const char *CurPtr) {
         CurPtr += 16;
       }
 
+#elif defined(__ARM_NEON) && defined(__aarch64__) &&                           \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      uint8x16_t Slashes = vdupq_n_u8('/');
+      while (CurPtr + 16 < BufferEnd) {
+        uint8x16_t V = vld1q_u8(reinterpret_cast<const uint8_t *>(CurPtr));
+        if (LLVM_UNLIKELY(vmaxvq_u8(V) >= 0x80))
+          break;
+        uint8x16_t Eq = vceqq_u8(V, Slashes);
+        uint64_t Mask = vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(Eq), 4)), 0);
+        if (Mask != 0) {
+          CurPtr += (llvm::countr_zero(Mask) >> 2) + 1;
+          goto FoundSlash;
+        }
+        CurPtr += 16;
+      }
 #else
       while (CurPtr + 16 < BufferEnd) {
         bool HasNonASCII = false;

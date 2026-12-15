@@ -1809,6 +1809,51 @@ Instruction *InstCombinerImpl::visitInsertElementInst(InsertElementInst &IE) {
     if (auto *NewIdx = getPreferredVectorIndex(IndexC))
       return replaceOperand(IE, 2, NewIdx);
 
+    // Fold insertelement (load <N x T>, Base), (load T, Base + Idx*sizeof(T)),
+    // Idx -> load <N x T>, Base when both loads are in the same basic block
+    // with no intervening memory writes.
+    if (auto *VecLI = dyn_cast<LoadInst>(VecOp)) {
+      if (auto *ScalarLI = dyn_cast<LoadInst>(ScalarOp);
+          ScalarLI && VecLI->isSimple() && ScalarLI->isSimple() &&
+          VecLI->getParent() == ScalarLI->getParent() &&
+          VecLI->getPointerAddressSpace() ==
+              ScalarLI->getPointerAddressSpace()) {
+        Type *ScalarTy = ScalarOp->getType();
+        TypeSize StoreSz = DL.getTypeStoreSize(ScalarTy);
+        TypeSize AllocSz = DL.getTypeAllocSize(ScalarTy);
+        if (!StoreSz.isScalable() && StoreSz == AllocSz &&
+            IndexC->getValue().ult(
+                IE.getType()->getElementCount().getKnownMinValue())) {
+          unsigned PtrBits =
+              DL.getIndexTypeSizeInBits(VecLI->getPointerOperandType());
+          APInt VecOff(PtrBits, 0), ScalarOff(PtrBits, 0);
+          const Value *VecBase =
+              VecLI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                  DL, VecOff, /*AllowNonInbounds=*/true);
+          const Value *ScalarBase =
+              ScalarLI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+                  DL, ScalarOff, /*AllowNonInbounds=*/true);
+          APInt ExpectedDelta(PtrBits,
+                              IndexC->getZExtValue() * AllocSz.getFixedValue());
+          if (VecBase == ScalarBase && (ScalarOff - VecOff) == ExpectedDelta) {
+            Instruction *First = VecLI->comesBefore(ScalarLI) ? VecLI : ScalarLI;
+            Instruction *Second = (First == VecLI) ? ScalarLI : VecLI;
+            bool Safe = true;
+            unsigned Steps = 0;
+            for (Instruction *Cur = First->getNextNode(); Cur != Second;
+                 Cur = Cur->getNextNode()) {
+              if (++Steps > 32 || Cur->mayWriteToMemory()) {
+                Safe = false;
+                break;
+              }
+            }
+            if (Safe)
+              return replaceInstUsesWith(IE, VecLI);
+          }
+        }
+      }
+    }
+
     Value *BaseVec, *OtherScalar;
     uint64_t OtherIndexVal;
     if (match(VecOp,

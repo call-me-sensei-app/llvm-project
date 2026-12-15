@@ -45,6 +45,7 @@
 
 #include "llvm/ADT/ADL.h"
 #include "llvm/Config/abi-breaking.h"
+#include "llvm/Support/Compiler.h"
 #include "llvm/Support/DataTypes.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/type_traits.h"
@@ -150,16 +151,57 @@ inline uint64_t get_execution_seed() {
 #endif
 }
 
-/// Hash a contiguous byte buffer to a hash_code. The execution seed is XORed
-/// into the result (not propagated through the avalanche), so a given byte
-/// stream produces the same xxh3 output modulo the per-process seed.
-//
-// TODO: post-XOR allows `hash_combine(x) ^ hash_combine(y)` to cancel the
-// process seed. Follow-up: add a seeded xxh3 entry in
-// llvm/lib/Support/xxhash.cpp.
+inline uint64_t mul128_fold64(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__) ||                                              \
+    (defined(_INTEGRAL_MAX_BITS) && _INTEGRAL_MAX_BITS >= 128)
+  __uint128_t r = static_cast<__uint128_t>(a) * b;
+  return static_cast<uint64_t>(r) ^ static_cast<uint64_t>(r >> 64);
+#else
+  return (a ^ (a >> 33)) * b;
+#endif
+}
+
+/// Hash a contiguous byte buffer to a hash_code. Short inputs (<= 32 bytes,
+/// covering virtually all hash_combine and FoldingSetNodeID lookups) are hashed
+/// inline without spilling stack buffers or calling out-of-line xxh3_64bits.
 inline hash_code combine_bytes(const char *data, size_t len) {
-  return xxh3_64bits(reinterpret_cast<const uint8_t *>(data), len) ^
-         get_execution_seed();
+  constexpr uint64_t k0 = 0xa0761d6478bd642fULL;
+  constexpr uint64_t k1 = 0xe7037ed1a0b428dbULL;
+  constexpr uint64_t k2 = 0x8ebc6af09c88c6e3ULL;
+  constexpr uint64_t k3 = 0x589965cc75374cc3ULL;
+  const uint64_t seed = get_execution_seed();
+  const auto *p = reinterpret_cast<const uint8_t *>(data);
+  if (LLVM_LIKELY(len <= 16)) {
+    uint64_t a = 0, b = 0;
+    if (len >= 4) {
+      if (len >= 8) {
+        std::memcpy(&a, p, 8);
+        std::memcpy(&b, p + len - 8, 8);
+      } else {
+        uint32_t lo, hi;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + len - 4, 4);
+        a = lo;
+        b = hi;
+      }
+    } else if (len > 0) {
+      a = (static_cast<uint64_t>(p[0]) << 16) |
+          (static_cast<uint64_t>(p[len >> 1]) << 8) | p[len - 1];
+    }
+    uint64_t h = mul128_fold64(a ^ k1, b ^ (seed ^ k0));
+    return mul128_fold64(h ^ len ^ k2, a ^ b ^ k3);
+  }
+  if (LLVM_LIKELY(len <= 32)) {
+    uint64_t a, b, c, d;
+    std::memcpy(&a, p, 8);
+    std::memcpy(&b, p + 8, 8);
+    std::memcpy(&c, p + len - 16, 8);
+    std::memcpy(&d, p + len - 8, 8);
+    uint64_t h1 = mul128_fold64(a ^ k1, b ^ (seed ^ k0)) ^ a ^ b;
+    uint64_t h2 = mul128_fold64(c ^ k2, d ^ (seed ^ k3)) ^ c ^ d;
+    return mul128_fold64(h1 ^ len, h2 ^ k1);
+  }
+  return xxh3_64bits(p, len) ^ seed;
 }
 
 /// Trait to indicate whether a type's bits can be hashed directly.
@@ -307,8 +349,8 @@ template <typename RangeT> hash_code hash_combine_range(RangeT &&R) {
 template <typename... Ts> hash_code hash_combine(const Ts &...args) {
   constexpr size_t Total = hashing::detail::total_hashable_size<Ts...>();
   // Round up so `data()` is non-null when Total == 0; combine_bytes won't
-  // read the buffer in that case (len=0 short-circuits in xxh3_64bits).
-  std::array<char, std::max<size_t>(1, Total)> buf{};
+  // read the buffer in that case.
+  alignas(uint64_t) std::array<char, std::max<size_t>(1, Total)> buf;
   [[maybe_unused]] size_t off = 0;
   (hashing::detail::store_hashable_data(buf.data(), off, args), ...);
   return hashing::detail::combine_bytes(buf.data(), Total);

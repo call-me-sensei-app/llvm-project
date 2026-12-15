@@ -138,8 +138,15 @@ struct llvm::GVNValueTable::Expression {
   }
 
   friend hash_code hash_value(const Expression &Value) {
-    return hash_combine(Value.Opcode, Value.Ty,
-                        hash_combine_range(Value.VarArgs));
+    uint64_t H = static_cast<uint64_t>(Value.Opcode) * 0x9e3779b97f4a7c15ULL;
+    H ^= reinterpret_cast<uintptr_t>(Value.Ty) * 0xbf58476d1ce4e5b9ULL;
+    H ^= H >> 30;
+    for (uint32_t Arg : Value.VarArgs) {
+      H ^= static_cast<uint64_t>(Arg) + 0x9e3779b97f4a7c15ULL + (H << 6) +
+           (H >> 2);
+    }
+    H *= 0x94d049bb133111ebULL;
+    return hash_code(static_cast<size_t>(H ^ (H >> 31)));
   }
 };
 

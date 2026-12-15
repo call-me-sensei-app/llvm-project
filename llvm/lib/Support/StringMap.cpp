@@ -42,7 +42,54 @@ static inline unsigned *getHashTable(StringMapEntryBase **TheTable,
   return reinterpret_cast<unsigned *>(TheTable + NumBuckets + 1);
 }
 
-uint32_t StringMapImpl::hash(StringRef Key) { return xxh3_64bits(Key); }
+uint32_t StringMapImpl::hash(StringRef Key) {
+  constexpr uint64_t k0 = 0xa0761d6478bd642fULL;
+  constexpr uint64_t k1 = 0xe7037ed1a0b428dbULL;
+  constexpr uint64_t k2 = 0x8ebc6af09c88c6e3ULL;
+  constexpr uint64_t k3 = 0x589965cc75374cc3ULL;
+  const size_t Len = Key.size();
+  const auto *P = reinterpret_cast<const uint8_t *>(Key.data());
+  auto Mix = [](uint64_t A, uint64_t B) -> uint64_t {
+#if defined(__SIZEOF_INT128__) ||                                              \
+    (defined(_INTEGRAL_MAX_BITS) && _INTEGRAL_MAX_BITS >= 128)
+    __uint128_t R = static_cast<__uint128_t>(A) * B;
+    return static_cast<uint64_t>(R) ^ static_cast<uint64_t>(R >> 64);
+#else
+    return (A ^ (A >> 33)) * B;
+#endif
+  };
+  if (LLVM_LIKELY(Len <= 16)) {
+    uint64_t A = 0, B = 0;
+    if (Len >= 4) {
+      if (Len >= 8) {
+        std::memcpy(&A, P, 8);
+        std::memcpy(&B, P + Len - 8, 8);
+      } else {
+        uint32_t Lo, Hi;
+        std::memcpy(&Lo, P, 4);
+        std::memcpy(&Hi, P + Len - 4, 4);
+        A = Lo;
+        B = Hi;
+      }
+    } else if (Len > 0) {
+      A = (static_cast<uint64_t>(P[0]) << 16) |
+          (static_cast<uint64_t>(P[Len >> 1]) << 8) | P[Len - 1];
+    }
+    uint64_t H = Mix(A ^ k1, B ^ k0);
+    return static_cast<uint32_t>(Mix(H ^ Len ^ k2, A ^ B ^ k3));
+  }
+  if (LLVM_LIKELY(Len <= 32)) {
+    uint64_t A, B, C, D;
+    std::memcpy(&A, P, 8);
+    std::memcpy(&B, P + 8, 8);
+    std::memcpy(&C, P + Len - 16, 8);
+    std::memcpy(&D, P + Len - 8, 8);
+    uint64_t H1 = Mix(A ^ k1, B ^ k0) ^ A ^ B;
+    uint64_t H2 = Mix(C ^ k2, D ^ k3) ^ C ^ D;
+    return static_cast<uint32_t>(Mix(H1 ^ Len, H2 ^ k1));
+  }
+  return static_cast<uint32_t>(xxh3_64bits(Key));
+}
 
 StringMapImpl::StringMapImpl(unsigned InitSize, unsigned itemSize)
     : ItemSize(itemSize) {
