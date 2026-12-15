@@ -77,6 +77,7 @@
 #include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/IPO/SampleProfile.h"
 #include "llvm/Transforms/IPO/SampleProfileProbe.h"
+#include "llvm/Transforms/IPO/TULocalDevirt.h"
 #include "llvm/Transforms/IPO/WholeProgramDevirt.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Instrumentation/AllocToken.h"
@@ -1066,6 +1067,12 @@ ModulePassManager PassBuilder::buildModuleSimplificationPipeline(
     MPM.addPass(createModuleToFunctionPassAdaptor(
         std::move(EarlyFPM), *PTO.EagerlyInvalidateAnalyses));
   }
+
+  // Devirtualize calls on types that are local to the module, whose possible
+  // callees are fully known without whole program visibility. Do this before
+  // inlining so that the devirtualized callees can be inlined.
+  if (Phase == ThinOrFullLTOPhase::None && Opts.enable_tu_local_devirt)
+    MPM.addPass(TULocalDevirtPass());
 
   if (LoadSampleProfile) {
     // Annotate sample profile right after early FPM to ensure freshness of

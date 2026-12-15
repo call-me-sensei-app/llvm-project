@@ -648,6 +648,10 @@ defm : ListField<"verify-pseudo-probe-funcs", "StringRef",
 defm : BoolField<"strip-global-constants", "false",
   "Removes debug compile units which reference to non-existing global constants">;
 
+// TULocalDevirt.cpp
+defm : ValueField<"tu-local-devirt-max-targets", "unsigned", "4",
+  "Maximum number of possible callees for which a virtual call on a module-local type is turned into a dispatch over direct calls">;
+
 // WholeProgramDevirt.cpp
 defm : BoolField<"devirtualize-speculatively", "false",
   "Enable speculative devirtualization optimization">;

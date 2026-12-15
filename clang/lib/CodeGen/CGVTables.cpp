@@ -1382,6 +1382,25 @@ bool CodeGenModule::HasHiddenLTOVisibility(const CXXRecordDecl *RD) {
   return !AlwaysHasLTOVisibilityPublic(RD);
 }
 
+bool CodeGenModule::shouldEmitTULocalDevirtMD(const CXXRecordDecl *RD) {
+  const CodeGenOptions &CGO = getCodeGenOpts();
+  // The type metadata is consumed by the optimizer (TULocalDevirtPass), which
+  // only runs in non-LTO optimization pipelines. LTO and speculative
+  // devirtualization already emit type metadata for all records.
+  if (!CGO.DevirtualizeTULocalClasses || CGO.OptimizationLevel == 0 ||
+      CGO.DisableLLVMPasses || CGO.PrepareForLTO || CGO.PrepareForThinLTO ||
+      CGO.LTOUnit || CGO.WholeProgramVTables || CGO.DevirtualizeSpeculatively)
+    return false;
+  if (!getTarget().getCXXABI().isItaniumFamily() ||
+      getLangOpts().RelativeCXXABIVTables || getLangOpts().AppleKext ||
+      getLangOpts().OpenMPIsTargetDevice || CGO.PointerAuth.CXXVTablePointers ||
+      CGO.PointerAuth.CXXVirtualFunctionPointers)
+    return false;
+  // Only records that are not externally visible are guaranteed to have all
+  // of their derived classes defined in this translation unit.
+  return !RD->isExternallyVisible();
+}
+
 llvm::GlobalObject::VCallVisibility CodeGenModule::GetVCallVisibilityLevel(
     const CXXRecordDecl *RD, llvm::DenseSet<const CXXRecordDecl *> &Visited) {
   // If we have already visited this RD (which means this is a recursive call
@@ -1423,8 +1442,15 @@ void CodeGenModule::EmitVTableTypeMetadata(const CXXRecordDecl *RD,
   // speculative devirtualization.
   // In IR instrumentation, the type metadata is used to find out vtable
   // definitions (for type profiling) among all global variables.
-  if (!getCodeGenOpts().LTOUnit && !getCodeGenOpts().hasProfileIRInstr() &&
-      !getCodeGenOpts().DevirtualizeSpeculatively)
+  // Otherwise, only emit type metadata for the address points of records that
+  // are local to the translation unit, to allow devirtualizing calls on them.
+  bool OnlyTULocal = !getCodeGenOpts().LTOUnit &&
+                     !getCodeGenOpts().hasProfileIRInstr() &&
+                     !getCodeGenOpts().DevirtualizeSpeculatively;
+  if (OnlyTULocal &&
+      llvm::none_of(VTLayout.getAddressPoints(), [&](const auto &AP) {
+        return shouldEmitTULocalDevirtMD(AP.first.getBase());
+      }))
     return;
 
   CharUnits ComponentWidth = GetTargetTypeStoreSize(getVTableComponentType());
@@ -1440,6 +1466,8 @@ void CodeGenModule::EmitVTableTypeMetadata(const CXXRecordDecl *RD,
   };
   std::vector<AddressPoint> AddressPoints;
   for (auto &&AP : VTLayout.getAddressPoints()) {
+    if (OnlyTULocal && !shouldEmitTULocalDevirtMD(AP.first.getBase()))
+      continue;
     AddressPoint N{AP.first.getBase(),
                    VTLayout.getVTableOffset(AP.second.VTableIndex) +
                        AP.second.AddressPointIndex,
@@ -1457,6 +1485,8 @@ void CodeGenModule::EmitVTableTypeMetadata(const CXXRecordDecl *RD,
   for (auto AP : AddressPoints) {
     // Create type metadata for the address point.
     AddVTableTypeMetadata(VTable, ComponentWidth * AP.Offset, AP.Base);
+    if (OnlyTULocal)
+      continue;
 
     // The class associated with each address point could also potentially be
     // used for indirect calls via a member function pointer, so we need to

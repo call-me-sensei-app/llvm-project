@@ -5090,6 +5090,14 @@ defm devirtualize_speculatively
                           "Enables speculative devirtualization optimization.">,
                   NegFlag<SetFalse>,
                   BothFlags<[], [ClangOption, CLOption, CC1Option]>>;
+defm devirtualize_tu_local_classes
+    : BoolFOption<"devirtualize-tu-local-classes",
+                  CodeGenOpts<"DevirtualizeTULocalClasses">, DefaultTrue,
+                  PosFlag<SetTrue>,
+                  NegFlag<SetFalse, [], [],
+                          "Disable devirtualization of virtual calls on "
+                          "classes that are local to the translation unit">,
+                  BothFlags<[], [ClangOption, CC1Option]>>;
 defm whole_program_vtables : BoolFOption<"whole-program-vtables",
   CodeGenOpts<"WholeProgramVTables">, DefaultFalse,
   PosFlag<SetTrue, [], [ClangOption, CC1Option],

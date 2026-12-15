@@ -78,6 +78,8 @@ defm : BoolField<"enable-post-pgo-loop-rotation", "true",
   "Run the loop rotation transformation after PGO instrumentation">;
 defm : BoolField<"enable-sampled-instrumentation", "false",
   "Enable profile instrumentation sampling (default = off)">;
+defm : BoolField<"enable-tu-local-devirt", "true",
+  "Enable devirtualization of calls on types that are local to the module">;
 defm : BoolField<"enable-unroll-and-jam", "false",
   "Enable Unroll And Jam Pass">;
 defm : BoolField<"extra-vectorizer-passes", "false",

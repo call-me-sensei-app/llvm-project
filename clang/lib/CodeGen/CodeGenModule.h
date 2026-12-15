@@ -1743,6 +1743,14 @@ public:
   /// (single-module) CFI and whole-program vtable optimization.
   bool AlwaysHasLTOVisibilityPublic(const CXXRecordDecl *RD);
 
+  /// Returns whether type metadata should be emitted for the given record
+  /// only to allow the optimizer to devirtualize virtual calls on it, because
+  /// the record is local to the translation unit: no other translation unit
+  /// can derive from it, so all virtual tables compatible with it are emitted
+  /// in this module. This is not needed when type metadata is emitted for all
+  /// records anyway (e.g. for whole program devirtualization).
+  bool shouldEmitTULocalDevirtMD(const CXXRecordDecl *RD);
+
   /// Returns the vcall visibility of the given type. This is the scope in which
   /// a virtual function call could be made which ends up being dispatched to a
   /// member function of this class. This scope can be wider than the visibility

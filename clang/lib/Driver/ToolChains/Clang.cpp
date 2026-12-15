@@ -8621,6 +8621,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    /*Default value*/ false))
     CmdArgs.push_back("-fdevirtualize-speculatively");
 
+  Args.addOptOutFlag(CmdArgs, options::OPT_fdevirtualize_tu_local_classes,
+                     options::OPT_fno_devirtualize_tu_local_classes);
+
   bool VirtualFunctionElimination =
       Args.hasFlag(options::OPT_fvirtual_function_elimination,
                    options::OPT_fno_virtual_function_elimination, false);

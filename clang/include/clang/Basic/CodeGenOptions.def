@@ -393,6 +393,11 @@ CODEGENOPT(EmitLLVMUseLists, 1, 0, Benign) ///< Control whether to serialize use
 
 CODEGENOPT(DevirtualizeSpeculatively, 1, 0, Benign) ///< Whether to apply the speculative
                                                     /// devirtualization optimization.
+CODEGENOPT(DevirtualizeTULocalClasses, 1, 1, Benign) ///< Whether to emit type metadata
+                                                     /// for devirtualizing virtual calls
+                                                     /// on classes that are local to the
+                                                     /// translation unit when optimizing
+                                                     /// without LTO.
 CODEGENOPT(WholeProgramVTables, 1, 0, Benign) ///< Whether to apply whole-program
                                               ///  vtable optimization.
 

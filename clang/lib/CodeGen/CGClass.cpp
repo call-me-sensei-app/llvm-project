@@ -2804,7 +2804,8 @@ void CodeGenFunction::EmitTypeMetadataCodeForVCall(const CXXRecordDecl *RD,
   // types of devirtualization.
   else if ((CGM.getCodeGenOpts().WholeProgramVTables &&
             !CGM.AlwaysHasLTOVisibilityPublic(RD)) ||
-           CGM.getCodeGenOpts().DevirtualizeSpeculatively) {
+           CGM.getCodeGenOpts().DevirtualizeSpeculatively ||
+           CGM.shouldEmitTULocalDevirtMD(RD)) {
     CanQualType Ty = CGM.getContext().getCanonicalTagType(RD);
     llvm::Metadata *MD = CGM.CreateMetadataIdentifierForType(Ty);
     llvm::Value *TypeId = llvm::MetadataAsValue::get(CGM.getLLVMContext(), MD);
