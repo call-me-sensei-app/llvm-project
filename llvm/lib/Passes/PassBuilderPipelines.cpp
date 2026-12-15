@@ -1237,6 +1237,10 @@ ModulePassManager PassBuilder::buildModuleSimplificationPipeline(
   else
     MPM.addPass(buildInlinerPipeline(Level, Phase));
 
+  // Run interprocedural constant propagation again now that the inliner and
+  // the function simplification pipeline are done (Fable 5.2 Max).
+  MPM.addPass(IPSCCPPass(IPSCCPOptions(/*AllowFuncSpec=*/false)));
+
   // Remove any dead arguments exposed by cleanups, constant folding globals,
   // and argument promotion.
   MPM.addPass(DeadArgumentEliminationPass());
