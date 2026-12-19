@@ -15,6 +15,10 @@
 #include "TargetImpl.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Support/Endian.h"
+#if !_WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::support::endian;
@@ -48,13 +52,33 @@ bool elf::isAArch64BTILandingPad(Ctx &ctx, Symbol &s, int64_t a) {
   // access.
   if (off >= isec->getSize())
     return true;
-  const uint8_t *buf = isec->content().begin();
-  // Synthetic sections may have a size but empty data - Assume that they won't
-  // contain a landing pad
-  if (buf == nullptr && isa<SyntheticSection>(isec))
+  uint32_t instr = 0;
+  if (LLVM_UNLIKELY(isec->deferredText)) {
+#if !_WIN32
+    if (off + 4 > isec->getSize() || !isec->file)
+      return true;
+    SmallString<256> pathBuf(isec->file->getName());
+    int fd = ::open(pathBuf.c_str(), O_RDONLY);
+    if (fd < 0)
+      return false;
+    uint8_t raw[4];
+    ssize_t n = ::pread(fd, raw, 4,
+                        static_cast<off_t>(isec->getDeferredFileOffset() + off));
+    ::close(fd);
+    if (n != 4)
+      return false;
+    instr = read32le(raw);
+#else
     return false;
-
-  const uint32_t instr = read32le(buf + off);
+#endif
+  } else {
+    const uint8_t *buf = isec->content().begin();
+    // Synthetic sections may have a size but empty data - Assume that they won't
+    // contain a landing pad
+    if (buf == nullptr && isa<SyntheticSection>(isec))
+      return false;
+    instr = read32le(buf + off);
+  }
   // All BTI instructions are HINT instructions which all have same encoding
   // apart from bits [11:5]
   if ((instr & 0xd503201f) == 0xd503201f &&

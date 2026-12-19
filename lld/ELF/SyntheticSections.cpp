@@ -380,47 +380,67 @@ bool EhFrameSection::compactLeafFdes() {
     return false;
   hasCompacted = true;
 
-  // Bail out if any FDE relocation is not a plain PC-relative relocation
-  // (e.g. an absolute relocation that could have a dynamic relocation pointing
-  // at its fixed offset in .eh_frame).
-  for (EhInputSection *sec : sections) {
-    if (!sec->isLive())
-      continue;
-    for (const Relocation &r : sec->relocations)
-      if (r.offset >= ciesEnd && r.expr != R_PC)
-        return false;
-  }
-
   constexpr uint8_t kPcRelSData4 = DW_EH_PE_pcrel | DW_EH_PE_sdata4;
-  SmallVector<size_t, 0> secOffBase(sections.size(), 0);
+  const size_t numSecs = sections.size();
+
+  SmallVector<size_t, 0> secOffBase(numSecs, 0);
   size_t totalFdeSlots = 0;
-  for (size_t si = 0, se = sections.size(); si != se; ++si) {
+  for (size_t si = 0; si != numSecs; ++si) {
     secOffBase[si] = totalFdeSlots;
     if (sections[si]->isLive())
       totalFdeSlots += sections[si]->fdes.size();
   }
-  SmallVector<ssize_t, 0> newOffs(totalFdeSlots, -1);
-  size_t curOutOff = ciesEnd;
-  size_t newNumFdes = 0;
-  bool anyMerged = false;
+  SmallVector<ssize_t, 0> localOffs(totalFdeSlots, -1);
 
-  bool prevMergeable = false;
-  uint32_t prevCieOff = 0;
-  uint64_t prevEndVA = 0;
-  uint32_t prevRange = 0;
-  uint32_t prevOrigRange = 0;
-  const EhSectionPiece *prevPiece = nullptr;
-  auto flushPrevMerged = [&]() {
-    if (prevPiece && prevRange != prevOrigRange)
-      mergedPcRanges[prevPiece] = prevRange;
+  struct SecCompactInfo {
+    SmallVector<std::pair<const EhSectionPiece *, uint32_t>, 0> localMerged;
+    size_t outSize = 0;
+    size_t keptFdes = 0;
+    size_t firstKeptIdx = SIZE_MAX;
+    size_t firstFdeSize = 0;
+    bool firstMergeable = false;
+    uint32_t firstCieOff = 0;
+    uint64_t firstStartVA = 0;
+    uint32_t firstPcRange = 0;
+    uint32_t firstOrigRange = 0;
+    const EhSectionPiece *firstPiece = nullptr;
+    bool lastMergeable = false;
+    uint32_t lastCieOff = 0;
+    uint64_t lastEndVA = 0;
+    uint32_t lastRange = 0;
+    uint32_t lastOrigRange = 0;
+    const EhSectionPiece *lastPiece = nullptr;
+    bool anyMerged = false;
   };
 
-  SmallVector<bool, 4> cieCanMerge;
-  for (size_t si = 0, se = sections.size(); si != se; ++si) {
+  std::vector<SecCompactInfo> secInfos(numSecs);
+  std::atomic<bool> bailOut{false};
+
+  auto scanSec = [&](size_t si) {
+    if (bailOut.load(std::memory_order_relaxed))
+      return;
     EhInputSection *sec = sections[si];
     if (!sec->isLive())
-      continue;
-    cieCanMerge.clear();
+      return;
+
+    // Bail out if any FDE relocation is not a plain PC-relative relocation
+    // (e.g. an absolute relocation that could have a dynamic relocation
+    // pointing at its fixed offset in .eh_frame).
+    for (const Relocation &r : sec->relocations) {
+      if (r.offset >= ciesEnd && r.expr != R_PC) {
+        bailOut.store(true, std::memory_order_relaxed);
+        return;
+      }
+    }
+
+    const size_t fe = sec->fdes.size();
+    if (fe == 0)
+      return;
+
+    SecCompactInfo &info = secInfos[si];
+    ssize_t *secLocalOffs = localOffs.data() + secOffBase[si];
+
+    SmallVector<bool, 4> cieCanMerge;
     cieCanMerge.reserve(sec->cies.size());
     for (size_t ci = 0, ce = sec->cies.size(); ci != ce; ++ci) {
       uint32_t cieOff = sec->cieOutputOffs[ci];
@@ -429,8 +449,24 @@ bool EhFrameSection::compactLeafFdes() {
       cieCanMerge.push_back(ok);
     }
 
-    ssize_t *secNewOffs = newOffs.data() + secOffBase[si];
-    for (size_t fi = 0, fe = sec->fdes.size(); fi != fe; ++fi) {
+    size_t localOutOff = 0;
+    bool prevMergeable = false;
+    uint32_t prevCieOff = 0;
+    uint64_t prevEndVA = 0;
+    uint32_t prevRange = 0;
+    uint32_t prevOrigRange = 0;
+    const EhSectionPiece *prevPiece = nullptr;
+
+    auto flushLocalPrev = [&]() {
+      if (prevPiece && prevRange != prevOrigRange) {
+        if (prevPiece == info.firstPiece)
+          info.firstPcRange = prevRange;
+        else
+          info.localMerged.emplace_back(prevPiece, prevRange);
+      }
+    };
+
+    for (size_t fi = 0; fi != fe; ++fi) {
       const EhSectionPiece &fde = sec->fdes[fi];
       if (fde.outputOff == -1)
         continue;
@@ -466,14 +502,25 @@ bool EhFrameSection::compactLeafFdes() {
           uint64_t(prevRange) + pcRange <= UINT32_MAX) {
         prevRange += pcRange;
         prevEndVA += pcRange;
-        anyMerged = true;
+        info.anyMerged = true;
         continue;
       }
 
-      flushPrevMerged();
-      secNewOffs[fi] = curOutOff;
-      curOutOff += fde.size;
-      ++newNumFdes;
+      flushLocalPrev();
+      secLocalOffs[fi] = static_cast<ssize_t>(localOutOff);
+      localOutOff += fde.size;
+      ++info.keptFdes;
+
+      if (info.firstKeptIdx == SIZE_MAX) {
+        info.firstKeptIdx = fi;
+        info.firstFdeSize = fde.size;
+        info.firstMergeable = curMergeable;
+        info.firstCieOff = cieOff;
+        info.firstStartVA = startVA;
+        info.firstPcRange = pcRange;
+        info.firstOrigRange = pcRange;
+        info.firstPiece = &fde;
+      }
 
       if (curMergeable) {
         prevMergeable = true;
@@ -487,31 +534,122 @@ bool EhFrameSection::compactLeafFdes() {
         prevPiece = nullptr;
       }
     }
+
+    info.outSize = localOutOff;
+    info.lastMergeable = prevMergeable;
+    info.lastCieOff = prevCieOff;
+    info.lastEndVA = prevEndVA;
+    info.lastRange = prevRange;
+    info.lastOrigRange = prevOrigRange;
+    info.lastPiece = prevPiece;
+    if (info.keptFdes == 1 && prevPiece == info.firstPiece && prevMergeable)
+      info.firstPcRange = prevRange;
+  };
+
+  if (numSecs >= 16)
+    parallelFor(0, numSecs, scanSec);
+  else
+    for (size_t si = 0; si != numSecs; ++si)
+      scanSec(si);
+
+  if (bailOut.load(std::memory_order_relaxed))
+    return false;
+
+  // O(numSecs) stitch across section boundaries + compute global offsets.
+  SmallVector<ssize_t, 0> secBaseOff(numSecs, 0);
+  firstFdes.clear();
+  firstFdes.resize(numSecs);
+  size_t curOutOff = ciesEnd;
+  size_t newNumFdes = 0;
+  bool anyMerged = false;
+
+  bool prevMergeable = false;
+  uint32_t prevCieOff = 0;
+  uint64_t prevEndVA = 0;
+  uint32_t prevRange = 0;
+  uint32_t prevOrigRange = 0;
+  const EhSectionPiece *prevPiece = nullptr;
+  auto flushPrevMerged = [&]() {
+    if (prevPiece && prevRange != prevOrigRange)
+      mergedPcRanges[prevPiece] = prevRange;
+  };
+
+  for (size_t si = 0; si != numSecs; ++si) {
+    firstFdes[si] = newNumFdes;
+    SecCompactInfo &info = secInfos[si];
+    if (info.keptFdes == 0)
+      continue;
+
+    anyMerged |= info.anyMerged;
+
+    bool mergedFirst = prevMergeable && info.firstMergeable &&
+                       prevCieOff == info.firstCieOff &&
+                       prevEndVA == info.firstStartVA &&
+                       uint64_t(prevRange) + info.firstPcRange <= UINT32_MAX;
+
+    if (info.keptFdes == 1) {
+      if (mergedFirst) {
+        prevRange += info.firstPcRange;
+        prevEndVA += info.firstPcRange;
+        localOffs[secOffBase[si] + info.firstKeptIdx] = -1;
+        info.keptFdes = 0;
+        info.outSize = 0;
+        anyMerged = true;
+      } else {
+        flushPrevMerged();
+        secBaseOff[si] = static_cast<ssize_t>(curOutOff);
+        curOutOff += info.outSize;
+        newNumFdes += 1;
+        prevMergeable = info.lastMergeable;
+        prevCieOff = info.lastCieOff;
+        prevEndVA = info.lastEndVA;
+        prevRange = info.lastRange;
+        prevOrigRange = info.lastOrigRange;
+        prevPiece = info.lastPiece;
+      }
+      continue;
+    }
+
+    if (mergedFirst) {
+      prevRange += info.firstPcRange;
+      prevEndVA += info.firstPcRange;
+      flushPrevMerged();
+      localOffs[secOffBase[si] + info.firstKeptIdx] = -1;
+      info.keptFdes -= 1;
+      secBaseOff[si] = static_cast<ssize_t>(curOutOff) -
+                       static_cast<ssize_t>(info.firstFdeSize);
+      curOutOff += info.outSize - info.firstFdeSize;
+      anyMerged = true;
+    } else {
+      flushPrevMerged();
+      if (info.firstPiece && info.firstPcRange != info.firstOrigRange)
+        mergedPcRanges[info.firstPiece] = info.firstPcRange;
+      secBaseOff[si] = static_cast<ssize_t>(curOutOff);
+      curOutOff += info.outSize;
+    }
+
+    for (const auto &kv : info.localMerged)
+      mergedPcRanges[kv.first] = kv.second;
+
+    newNumFdes += info.keptFdes;
+    prevMergeable = info.lastMergeable;
+    prevCieOff = info.lastCieOff;
+    prevEndVA = info.lastEndVA;
+    prevRange = info.lastRange;
+    prevOrigRange = info.lastOrigRange;
+    prevPiece = info.lastPiece;
   }
   flushPrevMerged();
 
   if (!anyMerged)
     return false;
 
-  // Remap FDE relocations and update FDE output offsets.
-  firstFdes.clear();
-  firstFdes.resize(sections.size());
-  size_t runningFdes = 0;
-  for (size_t si = 0, se = sections.size(); si != se; ++si) {
-    firstFdes[si] = runningFdes;
-    EhInputSection *sec = sections[si];
-    if (!sec->isLive())
-      continue;
-    const ssize_t *secNewOffs = newOffs.data() + secOffBase[si];
-    for (size_t fi = 0, fe = sec->fdes.size(); fi != fe; ++fi)
-      if (secNewOffs[fi] != -1)
-        ++runningFdes;
-  }
   auto remapSec = [&](size_t si) {
     EhInputSection *sec = sections[si];
-    if (!sec->isLive())
+    if (!sec->isLive() || sec->fdes.empty())
       return;
-    const ssize_t *secNewOffs = newOffs.data() + secOffBase[si];
+    const ssize_t baseOff = secBaseOff[si];
+    const ssize_t *locOffs = localOffs.data() + secOffBase[si];
 
     // Update sec->relocations offsets in a single linear pass.
     size_t fdeIdx = 0;
@@ -528,20 +666,22 @@ bool EhFrameSection::compactLeafFdes() {
                   r.offset))
         ++fdeIdx;
       assert(fdeIdx < sec->fdes.size());
-      if (secNewOffs[fdeIdx] == -1)
+      if (locOffs[fdeIdx] == -1)
         continue;
-      r.offset = secNewOffs[fdeIdx] + (r.offset - sec->fdes[fdeIdx].outputOff);
+      r.offset = (baseOff + locOffs[fdeIdx]) +
+                 (r.offset - sec->fdes[fdeIdx].outputOff);
       sec->relocations[outRelIdx++] = r;
     }
     sec->relocations.resize(outRelIdx);
 
     for (size_t fi = 0, fe = sec->fdes.size(); fi != fe; ++fi)
-      sec->fdes[fi].outputOff = secNewOffs[fi];
+      sec->fdes[fi].outputOff =
+          (locOffs[fi] == -1) ? -1 : (baseOff + locOffs[fi]);
   };
-  if (sections.size() >= 16)
-    parallelFor(0, sections.size(), remapSec);
+  if (numSecs >= 16)
+    parallelFor(0, numSecs, remapSec);
   else
-    for (size_t si = 0, se = sections.size(); si != se; ++si)
+    for (size_t si = 0; si != numSecs; ++si)
       remapSec(si);
 
   numFdes = newNumFdes;
@@ -2258,71 +2398,40 @@ void SymbolTableBaseSection::sortSymTabSymbols() {
       return 0;
     };
 
-    size_t numOsecs = ctx.outputSections.size() + 1;
-    SmallVector<uint8_t, 64> secKinds(numOsecs, 0);
-    SmallVector<uint64_t, 64> secMinVA(numOsecs, UINT64_MAX);
-    SmallVector<uint32_t, 64> secMinIdx(numOsecs, UINT32_MAX);
-    bool anyDropped = false;
-    bool anyMixed = false;
+    struct MapSymRec {
+      uint32_t osecIdx;
+      uint64_t va;
+      uint32_t symIdx;
+      uint8_t kind;
+    };
 
-    for (size_t i = 0, e = symbols.size(); i != e; ++i) {
-      const Symbol *sym = symbols[i].sym;
-      if (!sym->isLocal() || sym->type != STT_NOTYPE)
-        continue;
-      auto *d = dyn_cast<Defined>(sym);
-      if (!d || d->size != 0)
-        continue;
-      uint8_t kind = getMapKind(symbols[i], d);
-      if (!kind)
-        continue;
-      const OutputSection *osec = d->getOutputSection();
-      if (!osec)
-        continue;
-      uint32_t osecIdx = osec->sectionIndex;
-      if (LLVM_UNLIKELY(osecIdx >= secKinds.size())) {
-        secKinds.resize(osecIdx + 1, 0);
-        secMinVA.resize(osecIdx + 1, UINT64_MAX);
-        secMinIdx.resize(osecIdx + 1, UINT32_MAX);
-      }
-      uint8_t prev = secKinds[osecIdx];
-      uint8_t merged = prev | kind;
-      secKinds[osecIdx] = merged;
-      if (merged == 3) {
-        anyMixed = true;
-        continue;
-      }
-      uint64_t va = d->getVA(ctx);
-      if (prev == 0) {
-        secMinVA[osecIdx] = va;
-        secMinIdx[osecIdx] = static_cast<uint32_t>(i);
-      } else if (va < secMinVA[osecIdx]) {
-        uint32_t oldIdx = secMinIdx[osecIdx];
-        if (symbols[oldIdx].sym->file != ctx.internalFile) {
-          if (drop.empty())
-            drop.assign(symbols.size(), 0);
-          drop[oldIdx] = 1;
-          anyDropped = true;
-        }
-        secMinVA[osecIdx] = va;
-        secMinIdx[osecIdx] = static_cast<uint32_t>(i);
-      } else if (sym->file != ctx.internalFile) {
-        if (drop.empty())
-          drop.assign(symbols.size(), 0);
-        drop[i] = 1;
-        anyDropped = true;
-      }
-    }
+    size_t maxOsecIdx = ctx.outputSections.size();
+    for (const OutputSection *osec : ctx.outputSections)
+      if (osec->sectionIndex > maxOsecIdx)
+        maxOsecIdx = osec->sectionIndex;
+    const size_t numOsecs = maxOsecIdx + 1;
+    const size_t totalSyms = symbols.size();
+    constexpr size_t kChunk = 8192;
+    const size_t numChunks =
+        totalSyms >= 65536 ? (totalSyms + kChunk - 1) / kChunk : 1;
 
-    if (anyMixed) {
-      // Slow path only for output sections containing BOTH $x and $d.
-      struct MapSymRec {
-        uint32_t osecIdx;
-        uint64_t va;
-        uint32_t symIdx;
-        uint8_t kind;
-      };
-      SmallVector<MapSymRec, 0> mapSyms;
-      for (size_t i = 0, e = symbols.size(); i != e; ++i) {
+    struct ChunkSummary {
+      SmallVector<uint8_t, 64> kinds;
+      SmallVector<uint64_t, 64> minVA;
+      SmallVector<uint32_t, 64> minIdx;
+      SmallVector<uint32_t, 0> mapIndices;
+    };
+    std::vector<ChunkSummary> chunks(numChunks);
+
+    auto scanChunk = [&](size_t ci) {
+      const size_t begin = ci * kChunk;
+      const size_t end =
+          std::min(totalSyms, numChunks == 1 ? totalSyms : begin + kChunk);
+      auto &cs = chunks[ci];
+      cs.kinds.assign(numOsecs, 0);
+      cs.minVA.assign(numOsecs, UINT64_MAX);
+      cs.minIdx.assign(numOsecs, UINT32_MAX);
+      for (size_t i = begin; i != end; ++i) {
         const Symbol *sym = symbols[i].sym;
         if (!sym->isLocal() || sym->type != STT_NOTYPE)
           continue;
@@ -2333,37 +2442,101 @@ void SymbolTableBaseSection::sortSymTabSymbols() {
         if (!kind)
           continue;
         const OutputSection *osec = d->getOutputSection();
-        if (!osec || osec->sectionIndex >= secKinds.size() ||
-            secKinds[osec->sectionIndex] != 3)
+        if (!osec)
           continue;
-        if (!drop.empty())
-          drop[i] = 0;
-        mapSyms.push_back(
-            {osec->sectionIndex, d->getVA(ctx), static_cast<uint32_t>(i),
-             kind});
+        uint32_t osecIdx = osec->sectionIndex;
+        if (LLVM_UNLIKELY(osecIdx >= cs.kinds.size())) {
+          cs.kinds.resize(osecIdx + 1, 0);
+          cs.minVA.resize(osecIdx + 1, UINT64_MAX);
+          cs.minIdx.resize(osecIdx + 1, UINT32_MAX);
+        }
+        cs.kinds[osecIdx] |= kind;
+        cs.mapIndices.push_back(static_cast<uint32_t>(i));
+        if (cs.kinds[osecIdx] != 3) {
+          uint64_t va = d->getVA(ctx);
+          if (va < cs.minVA[osecIdx]) {
+            cs.minVA[osecIdx] = va;
+            cs.minIdx[osecIdx] = static_cast<uint32_t>(i);
+          }
+        }
       }
-      if (mapSyms.size() >= 2) {
-        llvm::sort(mapSyms, [](const MapSymRec &a, const MapSymRec &b) {
+    };
+
+    if (numChunks > 1)
+      parallelFor(0, numChunks, scanChunk);
+    else
+      scanChunk(0);
+
+    size_t mergedOsecs = numOsecs;
+    for (const auto &cs : chunks)
+      if (cs.kinds.size() > mergedOsecs)
+        mergedOsecs = cs.kinds.size();
+    SmallVector<uint8_t, 64> secKinds(mergedOsecs, 0);
+    SmallVector<uint64_t, 64> secMinVA(mergedOsecs, UINT64_MAX);
+    SmallVector<uint32_t, 64> secMinIdx(mergedOsecs, UINT32_MAX);
+    bool anyMixed = false;
+    size_t totalMapSyms = 0;
+    for (const auto &cs : chunks) {
+      totalMapSyms += cs.mapIndices.size();
+      for (size_t s = 0, se = cs.kinds.size(); s != se; ++s) {
+        if (!cs.kinds[s])
+          continue;
+        secKinds[s] |= cs.kinds[s];
+        if (secKinds[s] == 3) {
+          anyMixed = true;
+        } else if (cs.minVA[s] < secMinVA[s] ||
+                   (cs.minVA[s] == secMinVA[s] && cs.minIdx[s] < secMinIdx[s])) {
+          secMinVA[s] = cs.minVA[s];
+          secMinIdx[s] = cs.minIdx[s];
+        }
+      }
+    }
+
+    if (totalMapSyms >= 2) {
+      drop.assign(totalSyms, 0);
+      SmallVector<MapSymRec, 0> mixedSyms;
+      bool anyDropped = false;
+
+      for (const auto &cs : chunks) {
+        for (uint32_t symIdx : cs.mapIndices) {
+          const Symbol *sym = symbols[symIdx].sym;
+          auto *d = cast<Defined>(sym);
+          uint32_t osecIdx = d->getOutputSection()->sectionIndex;
+          if (secKinds[osecIdx] == 3) {
+            mixedSyms.push_back(
+                {osecIdx, d->getVA(ctx), symIdx, getMapKind(symbols[symIdx], d)});
+          } else if (symIdx != secMinIdx[osecIdx] &&
+                     sym->file != ctx.internalFile) {
+            drop[symIdx] = 1;
+            anyDropped = true;
+          }
+        }
+      }
+
+      if (anyMixed && mixedSyms.size() >= 2) {
+        auto cmpRec = [](const MapSymRec &a, const MapSymRec &b) {
           if (a.osecIdx != b.osecIdx)
             return a.osecIdx < b.osecIdx;
           if (a.va != b.va)
             return a.va < b.va;
           return a.symIdx < b.symIdx;
-        });
-        if (drop.empty())
-          drop.assign(symbols.size(), 0);
-        size_t j = 0, n = mapSyms.size();
+        };
+        if (mixedSyms.size() >= 1024)
+          parallelSort(mixedSyms, cmpRec);
+        else
+          llvm::sort(mixedSyms, cmpRec);
+        size_t j = 0, n = mixedSyms.size();
         while (j < n) {
-          uint32_t curSec = mapSyms[j].osecIdx;
+          uint32_t curSec = mixedSyms[j].osecIdx;
           uint8_t prevKind = 0; // 0 = none, 1 = $x, 2 = $d, 3 = mixed
-          while (j < n && mapSyms[j].osecIdx == curSec) {
-            uint64_t curVA = mapSyms[j].va;
+          while (j < n && mixedSyms[j].osecIdx == curSec) {
+            uint64_t curVA = mixedSyms[j].va;
             size_t k = j + 1;
             bool mixed = false;
-            uint8_t firstKind = mapSyms[j].kind;
-            while (k < n && mapSyms[k].osecIdx == curSec &&
-                   mapSyms[k].va == curVA) {
-              if (mapSyms[k].kind != firstKind)
+            uint8_t firstKind = mixedSyms[j].kind;
+            while (k < n && mixedSyms[k].osecIdx == curSec &&
+                   mixedSyms[k].va == curVA) {
+              if (mixedSyms[k].kind != firstKind)
                 mixed = true;
               ++k;
             }
@@ -2371,20 +2544,24 @@ void SymbolTableBaseSection::sortSymTabSymbols() {
               prevKind = 3;
             } else if (prevKind == firstKind) {
               for (size_t m = j; m < k; ++m)
-                if (symbols[mapSyms[m].symIdx].sym->file != ctx.internalFile)
-                  drop[mapSyms[m].symIdx] = 1;
+                if (symbols[mixedSyms[m].symIdx].sym->file != ctx.internalFile) {
+                  drop[mixedSyms[m].symIdx] = 1;
+                  anyDropped = true;
+                }
             } else {
               for (size_t m = j + 1; m < k; ++m)
-                if (symbols[mapSyms[m].symIdx].sym->file != ctx.internalFile)
-                  drop[mapSyms[m].symIdx] = 1;
+                if (symbols[mixedSyms[m].symIdx].sym->file != ctx.internalFile) {
+                  drop[mixedSyms[m].symIdx] = 1;
+                  anyDropped = true;
+                }
               prevKind = firstKind;
             }
             j = k;
           }
         }
       }
-    } else if (!anyDropped) {
-      drop.clear();
+      if (!anyDropped)
+        drop.clear();
     }
   }
 
