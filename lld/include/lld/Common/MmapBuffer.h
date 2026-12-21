@@ -171,6 +171,12 @@ public:
                        MAP_PRIVATE | MAP_ANON, -1, 0);
       if (p != MAP_FAILED)
         return p;
+      void *heapPtr = llvm::allocate_buffer(size, alignment);
+      auto &reg = getHeapFallbackRegistry();
+      std::lock_guard<std::mutex> lk(reg.mu);
+      reg.ptrs.push_back(heapPtr);
+      reg.hasAny.store(true, std::memory_order_release);
+      return heapPtr;
     }
 #endif
     return llvm::allocate_buffer(size, alignment);
@@ -182,6 +188,20 @@ public:
     static const size_t pageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
     size_t ps = pageSize ? pageSize : 4096;
     if (alignment <= ps) {
+      auto &reg = getHeapFallbackRegistry();
+      if (LLVM_UNLIKELY(reg.hasAny.load(std::memory_order_acquire))) {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        for (size_t i = 0, e = reg.ptrs.size(); i != e; ++i) {
+          if (reg.ptrs[i] == ptr) {
+            reg.ptrs[i] = reg.ptrs.back();
+            reg.ptrs.pop_back();
+            if (reg.ptrs.empty())
+              reg.hasAny.store(false, std::memory_order_release);
+            llvm::deallocate_buffer(const_cast<void *>(ptr), size, alignment);
+            return;
+          }
+        }
+      }
       size_t aligned = llvm::alignTo(size, ps);
       ::munmap(const_cast<void *>(ptr), aligned);
       return;
@@ -190,6 +210,19 @@ public:
     llvm::deallocate_buffer(const_cast<void *>(ptr), size, alignment);
   }
   using AllocatorBase<MmapSlabAllocator>::Deallocate;
+
+private:
+#if !_WIN32
+  struct HeapFallbackRegistry {
+    std::atomic<bool> hasAny{false};
+    std::mutex mu;
+    std::vector<const void *> ptrs;
+  };
+  static HeapFallbackRegistry &getHeapFallbackRegistry() {
+    static HeapFallbackRegistry reg;
+    return reg;
+  }
+#endif
 };
 
 // Lightweight read-only file mapping that immediately unmaps on reset() or

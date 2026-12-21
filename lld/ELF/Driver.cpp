@@ -60,6 +60,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/GlobPattern.h"
 #if !_WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -233,6 +234,49 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
   return v;
 }
 
+#if !_WIN32
+static bool probeStreamedAArch64Obj(StringRef path, uint64_t &fileSize,
+                                    uint8_t &osabi, uint8_t &abiVersion) {
+  SmallString<256> pathBuf(path);
+  int fd = ::open(pathBuf.c_str(), O_RDONLY | O_NONBLOCK);
+  if (fd < 0)
+    return false;
+  struct stat st;
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096) {
+    ::close(fd);
+    return false;
+  }
+  ELF64LE::Ehdr ehdr;
+  auto *dst = reinterpret_cast<uint8_t *>(&ehdr);
+  size_t done = 0;
+  while (done < sizeof(ehdr)) {
+    ssize_t n = ::pread(fd, dst + done, sizeof(ehdr) - done,
+                        static_cast<off_t>(done));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      ::close(fd);
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  if (memcmp(ehdr.e_ident, ElfMagic, 4) != 0 ||
+      ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_type != ET_REL ||
+      ehdr.e_machine != EM_AARCH64)
+    return false;
+  fileSize = static_cast<uint64_t>(st.st_size);
+  osabi = ehdr.e_ident[EI_OSABI];
+  abiVersion = ehdr.e_ident[EI_ABIVERSION];
+  return true;
+}
+#endif
+
 // Opens a file and create a file object. Path has to be resolved already.
 // Every regular input (not linker scripts) is recorded as a
 // LoadJob. Inside createFiles() jobs batch up and are expanded in parallel at
@@ -247,6 +291,9 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
       !ctx.arg.fatLTOObjects && !ctx.arg.relocatable && !ctx.arg.emitRelocs &&
       !ctx.arg.compressDebugSections && ctx.arg.compressSections.empty() &&
       !ctx.arg.fixCortexA53Errata843419 && !ctx.arg.oFormatBinary &&
+      !ctx.arg.bpStartupFunctionSort &&
+      !ctx.arg.bpFunctionOrderForCompression &&
+      !ctx.arg.bpDataOrderForCompression &&
       ctx.arg.bpCompressionSortSpecs.empty() &&
       !ctx.arg.bpCompressionSortStartupFunctions &&
       ctx.arg.irpgoProfilePath.empty() &&
@@ -254,42 +301,31 @@ void LinkerDriver::addFile(StringRef path, bool withLOption) {
       ctx.arg.chroot.empty() && ctx.arg.remapInputs.empty() &&
       ctx.arg.remapInputsWildcards.empty() &&
       (ctx.arg.emachine == EM_NONE || ctx.arg.emachine == EM_AARCH64)) {
-    SmallString<256> pathBuf(path);
-    int fd = ::open(pathBuf.c_str(), O_RDONLY);
-    if (fd >= 0) {
-      struct stat st;
-      ELF64LE::Ehdr ehdr;
-      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096 &&
-          ::pread(fd, &ehdr, sizeof(ehdr), 0) ==
-              static_cast<ssize_t>(sizeof(ehdr)) &&
-          memcmp(ehdr.e_ident, ElfMagic, 4) == 0 &&
-          ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
-          ehdr.e_ident[EI_DATA] == ELFDATA2LSB && ehdr.e_type == ET_REL &&
-          ehdr.e_machine == EM_AARCH64) {
-        ::close(fd);
-        StringRef savedPath = ctx.saver.save(path);
-        Log(ctx) << savedPath;
-        ctx.arg.dependencyFiles.insert(llvm::CachedHashString(savedPath));
-        LoadJob job{MemoryBufferRef(),
-                    savedPath,
-                    LoadJob::StreamedObj,
-                    inWholeArchive,
-                    inLib,
-                    ctx.arg.asNeeded,
-                    withLOption,
-                    ehdr.e_ident[EI_OSABI],
-                    ehdr.e_ident[EI_ABIVERSION],
-                    nextGroupId,
-                    static_cast<uint64_t>(st.st_size),
-                    {},
-                    {},
-                    {}};
-        loadJobs.push_back(std::move(job));
-        if (!isInGroup)
-          ++nextGroupId;
-        return;
-      }
-      ::close(fd);
+    uint64_t fileSize = 0;
+    uint8_t osabi = 0;
+    uint8_t abiVersion = 0;
+    if (probeStreamedAArch64Obj(path, fileSize, osabi, abiVersion)) {
+      StringRef savedPath = ctx.saver.save(path);
+      Log(ctx) << savedPath;
+      ctx.arg.dependencyFiles.insert(llvm::CachedHashString(savedPath));
+      LoadJob job{MemoryBufferRef(),
+                  savedPath,
+                  LoadJob::StreamedObj,
+                  inWholeArchive,
+                  inLib,
+                  ctx.arg.asNeeded,
+                  withLOption,
+                  osabi,
+                  abiVersion,
+                  nextGroupId,
+                  fileSize,
+                  {},
+                  {},
+                  {}};
+      loadJobs.push_back(std::move(job));
+      if (!isInGroup)
+        ++nextGroupId;
+      return;
     }
   }
 #endif
@@ -2331,6 +2367,9 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
         !ctx.arg.relocatable && !ctx.arg.emitRelocs &&
         !ctx.arg.compressDebugSections && ctx.arg.compressSections.empty() &&
         !ctx.arg.fixCortexA53Errata843419 && !ctx.arg.oFormatBinary &&
+        !ctx.arg.bpStartupFunctionSort &&
+        !ctx.arg.bpFunctionOrderForCompression &&
+        !ctx.arg.bpDataOrderForCompression &&
         ctx.arg.bpCompressionSortSpecs.empty() &&
         !ctx.arg.bpCompressionSortStartupFunctions &&
         ctx.arg.irpgoProfilePath.empty() &&
@@ -2349,27 +2388,11 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       std::vector<ProbeResult> results(pendingInputs.size());
       parallelFor(0, pendingInputs.size(), [&](size_t i) {
         StringRef path = pendingInputs[i];
-        SmallString<256> pathBuf(path);
-        int fd = ::open(pathBuf.c_str(), O_RDONLY);
-        if (fd >= 0) {
-          struct stat st;
-          ELF64LE::Ehdr ehdr;
-          if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-              st.st_size >= 4096 &&
-              ::pread(fd, &ehdr, sizeof(ehdr), 0) ==
-                  static_cast<ssize_t>(sizeof(ehdr)) &&
-              memcmp(ehdr.e_ident, ElfMagic, 4) == 0 &&
-              ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
-              ehdr.e_ident[EI_DATA] == ELFDATA2LSB && ehdr.e_type == ET_REL &&
-              ehdr.e_machine == EM_AARCH64) {
-            ::close(fd);
-            results[i].streamed = true;
-            results[i].fileSize = static_cast<uint64_t>(st.st_size);
-            results[i].osabi = ehdr.e_ident[EI_OSABI];
-            results[i].abiVersion = ehdr.e_ident[EI_ABIVERSION];
-            return;
-          }
-          ::close(fd);
+        if (probeStreamedAArch64Obj(path, results[i].fileSize,
+                                    results[i].osabi,
+                                    results[i].abiVersion)) {
+          results[i].streamed = true;
+          return;
         }
         auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
                                              /*RequiresNullTerminator=*/false);

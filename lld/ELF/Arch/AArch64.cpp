@@ -15,10 +15,6 @@
 #include "TargetImpl.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Support/Endian.h"
-#if !_WIN32
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 using namespace llvm;
 using namespace llvm::support::endian;
@@ -42,35 +38,26 @@ bool elf::isAArch64BTILandingPad(Ctx &ctx, Symbol &s, int64_t a) {
   if (s.isInPlt(ctx))
     return true;
   Defined *d = dyn_cast<Defined>(&s);
-  if (!isa_and_nonnull<InputSection>(d->section))
+  if (!d || !isa_and_nonnull<InputSection>(d->section))
     // All places that we cannot disassemble are responsible for making
     // the target a BTI landing pad.
     return true;
   InputSection *isec = cast<InputSection>(d->section);
   uint64_t off = d->value + a;
   // Likely user error, but protect ourselves against out of bounds
-  // access.
-  if (off >= isec->getSize())
+  // access (including reading a 4-byte instruction near section end).
+  if (off >= isec->getSize() || isec->getSize() - off < 4)
     return true;
   uint32_t instr = 0;
   if (LLVM_UNLIKELY(isec->deferredText)) {
-#if !_WIN32
-    if (off + 4 > isec->getSize() || !isec->file)
+    if (!isec->file)
       return true;
-    SmallString<256> pathBuf(isec->file->getName());
-    int fd = ::open(pathBuf.c_str(), O_RDONLY);
-    if (fd < 0)
-      return false;
     uint8_t raw[4];
-    ssize_t n = ::pread(fd, raw, 4,
-                        static_cast<off_t>(isec->getDeferredFileOffset() + off));
-    ::close(fd);
-    if (n != 4)
-      return false;
+    if (!elf::preadFileRange(isec->file->getName(), raw, 4,
+                             isec->getDeferredFileOffset() + off))
+      Fatal(ctx) << isec->file
+                 << ": failed to read deferred .text for BTI landing pad check";
     instr = read32le(raw);
-#else
-    return false;
-#endif
   } else {
     const uint8_t *buf = isec->content().begin();
     // Synthetic sections may have a size but empty data - Assume that they won't

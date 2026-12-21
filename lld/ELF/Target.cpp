@@ -125,6 +125,8 @@ ErrorPlace elf::getErrorPlace(Ctx &ctx, const uint8_t *loc) {
         matched = true;
       }
     } else {
+      if (!ctx.bufferStart && isec->deferredText)
+        continue;
       const uint8_t *isecLoc =
           ctx.bufferStart
               ? (ctx.bufferStart + isec->getParent()->offset + isec->outSecOff)

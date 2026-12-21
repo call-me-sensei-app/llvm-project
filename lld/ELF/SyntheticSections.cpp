@@ -484,7 +484,7 @@ bool EhFrameSection::compactLeafFdes() {
             (firstRel + 1 == sec->rels.size() ||
              sec->rels[firstRel + 1].offset >= fde.inputOff + fde.size)) {
           pcRange = read32(ctx, d.data() + 12);
-          if (pcRange > 0 &&
+          if (pcRange > 0 && pcRange <= static_cast<uint32_t>(INT32_MAX) &&
               llvm::all_of(d.slice(17), [](uint8_t b) { return b == 0; })) {
             const Relocation &rel = sec->rels[firstRel];
             if (auto *def = dyn_cast<Defined>(rel.sym)) {
@@ -499,7 +499,7 @@ bool EhFrameSection::compactLeafFdes() {
 
       if (prevMergeable && curMergeable && prevCieOff == cieOff &&
           prevEndVA == startVA &&
-          uint64_t(prevRange) + pcRange <= UINT32_MAX) {
+          uint64_t(prevRange) + pcRange <= static_cast<uint64_t>(INT32_MAX)) {
         prevRange += pcRange;
         prevEndVA += pcRange;
         info.anyMerged = true;
@@ -546,7 +546,7 @@ bool EhFrameSection::compactLeafFdes() {
       info.firstPcRange = prevRange;
   };
 
-  if (numSecs >= 16)
+  if (numSecs >= 16 || totalFdeSlots >= 4096)
     parallelFor(0, numSecs, scanSec);
   else
     for (size_t si = 0; si != numSecs; ++si)
@@ -554,6 +554,13 @@ bool EhFrameSection::compactLeafFdes() {
 
   if (bailOut.load(std::memory_order_relaxed))
     return false;
+
+  // Pre-reserve mergedPcRanges to avoid repeated hash-table growth.
+  size_t estMerged = 0;
+  for (const auto &info : secInfos)
+    estMerged += info.localMerged.size() + (info.anyMerged ? 1 : 0);
+  if (estMerged > 0)
+    mergedPcRanges.reserve(estMerged);
 
   // O(numSecs) stitch across section boundaries + compute global offsets.
   SmallVector<ssize_t, 0> secBaseOff(numSecs, 0);
@@ -582,10 +589,11 @@ bool EhFrameSection::compactLeafFdes() {
 
     anyMerged |= info.anyMerged;
 
-    bool mergedFirst = prevMergeable && info.firstMergeable &&
-                       prevCieOff == info.firstCieOff &&
-                       prevEndVA == info.firstStartVA &&
-                       uint64_t(prevRange) + info.firstPcRange <= UINT32_MAX;
+    bool mergedFirst =
+        prevMergeable && info.firstMergeable &&
+        prevCieOff == info.firstCieOff && prevEndVA == info.firstStartVA &&
+        uint64_t(prevRange) + info.firstPcRange <=
+            static_cast<uint64_t>(INT32_MAX);
 
     if (info.keptFdes == 1) {
       if (mergedFirst) {
@@ -666,6 +674,10 @@ bool EhFrameSection::compactLeafFdes() {
                   r.offset))
         ++fdeIdx;
       assert(fdeIdx < sec->fdes.size());
+      if (LLVM_UNLIKELY(fdeIdx >= sec->fdes.size())) {
+        sec->relocations[outRelIdx++] = r;
+        continue;
+      }
       if (locOffs[fdeIdx] == -1)
         continue;
       r.offset = (baseOff + locOffs[fdeIdx]) +
@@ -678,7 +690,7 @@ bool EhFrameSection::compactLeafFdes() {
       sec->fdes[fi].outputOff =
           (locOffs[fi] == -1) ? -1 : (baseOff + locOffs[fi]);
   };
-  if (numSecs >= 16)
+  if (numSecs >= 16 || totalFdeSlots >= 4096)
     parallelFor(0, numSecs, remapSec);
   else
     for (size_t si = 0; si != numSecs; ++si)
@@ -2412,8 +2424,12 @@ void SymbolTableBaseSection::sortSymTabSymbols() {
     const size_t numOsecs = maxOsecIdx + 1;
     const size_t totalSyms = symbols.size();
     constexpr size_t kChunk = 8192;
+    const size_t maxChunks = std::max<size_t>(1, 2 * ctx.arg.threadCount);
     const size_t numChunks =
-        totalSyms >= 65536 ? (totalSyms + kChunk - 1) / kChunk : 1;
+        totalSyms >= 65536
+            ? std::min((totalSyms + kChunk - 1) / kChunk, maxChunks)
+            : 1;
+    const size_t chunkSize = (totalSyms + numChunks - 1) / numChunks;
 
     struct ChunkSummary {
       SmallVector<uint8_t, 64> kinds;
@@ -2424,9 +2440,10 @@ void SymbolTableBaseSection::sortSymTabSymbols() {
     std::vector<ChunkSummary> chunks(numChunks);
 
     auto scanChunk = [&](size_t ci) {
-      const size_t begin = ci * kChunk;
-      const size_t end =
-          std::min(totalSyms, numChunks == 1 ? totalSyms : begin + kChunk);
+      const size_t begin = ci * chunkSize;
+      if (begin >= totalSyms)
+        return;
+      const size_t end = std::min(totalSyms, begin + chunkSize);
       auto &cs = chunks[ci];
       cs.kinds.assign(numOsecs, 0);
       cs.minVA.assign(numOsecs, UINT64_MAX);
