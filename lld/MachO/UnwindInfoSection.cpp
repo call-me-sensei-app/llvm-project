@@ -182,12 +182,17 @@ UnwindInfoSection::UnwindInfoSection()
 // associated unwind info.
 void UnwindInfoSection::addSymbol(const Defined *d) {
   bool hasUnwind = d->unwindEntry() != nullptr;
+  InputSection *isec = d->isec();
+  // Skip zero-size code sections without unwind entries (e.g. empty regular-LTO
+  // `lto.o` stubs containing only `ltmp0`): they cover no PC range and collide
+  // at the same functionAddress as the following function.
+  if (!hasUnwind && isec->getSize() == 0)
+    return;
   if (hasUnwind)
     allEntriesAreOmitted = false;
 
   // Most function symbols sit at offset 0 of their own subsection. Track them
   // with two bits on InputSection so we avoid building a large hash table.
-  InputSection *isec = d->isec();
   if (d->value == 0) {
     if (!isec->hasUnwindSymAtZero) {
       isec->hasUnwindSymAtZero = true;
@@ -518,19 +523,36 @@ void UnwindInfoSectionImpl::finalize() {
   // Release symbol list once cuEntries are populated.
   std::vector<const Defined *>().swap(symbols);
 
-  // Sort the entries by address.
+  // Sort the entries by address. When multiple entries share an address
+  // (e.g. a zero-length label colliding with the next function), keep the
+  // entry with unwind info / larger function length and deduplicate.
   auto cmpByAddr = [](const CompactUnwindEntry &a,
                       const CompactUnwindEntry &b) {
-    return a.functionAddress < b.functionAddress;
+    if (a.functionAddress != b.functionAddress)
+      return a.functionAddress < b.functionAddress;
+    bool aHasUnwind = (a.encoding != 0 || a.lsda != nullptr);
+    bool bHasUnwind = (b.encoding != 0 || b.lsda != nullptr);
+    if (aHasUnwind != bHasUnwind)
+      return aHasUnwind > bHasUnwind;
+    return a.functionLength > b.functionLength;
   };
   if (cuEntries.size() > 4096)
     parallelSort(cuEntries, cmpByAddr);
   else
     llvm::sort(cuEntries, cmpByAddr);
 
+  cuEntries.erase(
+      std::unique(cuEntries.begin(), cuEntries.end(),
+                  [](const CompactUnwindEntry &a, const CompactUnwindEntry &b) {
+                    return a.functionAddress == b.functionAddress;
+                  }),
+      cuEntries.end());
+
   // Record the ending boundary before we fold the entries.
-  cueEndBoundary =
-      cuEntries.back().functionAddress + cuEntries.back().functionLength;
+  cueEndBoundary = 0;
+  for (const CompactUnwindEntry &cu : cuEntries)
+    cueEndBoundary =
+        std::max(cueEndBoundary, cu.functionAddress + cu.functionLength);
 
   // Fold adjacent entries with matching encoding+personality and without LSDA
   // We use three iterators to fold in-situ:
