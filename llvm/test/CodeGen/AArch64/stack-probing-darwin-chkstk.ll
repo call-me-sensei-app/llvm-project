@@ -9,7 +9,7 @@ declare void @use(ptr)
 
 define void @large_fixed_frame() "probe-stack"="__chkstk_darwin" {
 ; CHECK-LABEL: _large_fixed_frame:
-; CHECK: sub sp, sp, #4096
+; CHECK: sub sp, sp, #1, lsl #12
 ; CHECK: ldr xzr, [sp]
 entry:
   %buf = alloca [8192 x i8], align 16
