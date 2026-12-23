@@ -2672,9 +2672,9 @@ bool AArch64LegalizerInfo::legalizeDynStackAlloc(
 
   // If stack probing is not enabled for this function, use the default
   // lowering.
-  if (!MF.getFunction().hasFnAttribute("probe-stack") ||
-      MF.getFunction().getFnAttribute("probe-stack").getValueAsString() !=
-          "inline-asm") {
+  if (!MF.getSubtarget<AArch64Subtarget>()
+           .getTargetLowering()
+           ->hasInlineStackProbe(MF)) {
     Helper.lowerDynStackAlloc(MI);
     return true;
   }

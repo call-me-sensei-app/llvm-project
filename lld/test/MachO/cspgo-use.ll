@@ -6,6 +6,7 @@
 
 ; RUN: llvm-as %s -o %t.o
 ; RUN: %lld -dylib --cs-profile-path=%t.profdata %t.o -o %t --lto-debug-pass-manager 2>&1 | FileCheck %s --implicit-check-not=PGOInstrumentation
+; RUN: %lld -dylib -mllvm -cs-profile-path=%t.profdata %t.o -o %t --lto-debug-pass-manager 2>&1 | FileCheck %s --implicit-check-not=PGOInstrumentation
 
 ; CHECK: Running pass: PGOInstrumentationUse
 

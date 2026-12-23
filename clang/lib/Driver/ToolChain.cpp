@@ -1328,18 +1328,28 @@ std::string ToolChain::GetLinkerPath(bool *LinkerIsLLD) const {
   // contain a path component separator.
   // -fuse-ld=lld can be used with --ld-path= to inform clang that the binary
   // that --ld-path= points to is lld.
-  if (const Arg *A = Args.getLastArg(options::OPT_ld_path_EQ)) {
-    std::string Path(A->getValue());
+  if (const Arg *LDPath = Args.getLastArg(options::OPT_ld_path_EQ)) {
+    std::string Path(LDPath->getValue());
     if (!Path.empty()) {
       if (llvm::sys::path::parent_path(Path).empty())
-        Path = GetProgramPath(A->getValue());
+        Path = GetProgramPath(LDPath->getValue());
       if (llvm::sys::fs::can_execute(Path)) {
-        if (LinkerIsLLD)
-          *LinkerIsLLD = UseLinker == "lld";
+        if (LinkerIsLLD) {
+          StringRef Name = llvm::sys::path::filename(Path);
+          Name.consume_back_insensitive(".exe");
+          bool PathIsLLD = Name.equals_insensitive("lld") ||
+                           Name.equals_insensitive("ld.lld") ||
+                           Name.equals_insensitive("ld64.lld") ||
+                           Name.equals_insensitive("lld-link") ||
+                           Name.equals_insensitive("wasm-ld");
+          *LinkerIsLLD = A ? (UseLinker == "lld")
+                           : (UseLinker == "lld" || PathIsLLD);
+        }
         return std::string(Path);
       }
     }
-    getDriver().Diag(diag::err_drv_invalid_linker_name) << A->getAsString(Args);
+    getDriver().Diag(diag::err_drv_invalid_linker_name)
+        << LDPath->getAsString(Args);
     return GetProgramPath(getDefaultLinker());
   }
   // If we're passed -fuse-ld= with no argument, or with the argument ld,

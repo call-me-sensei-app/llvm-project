@@ -2818,6 +2818,17 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
                        arg->getSpelling());
 
     for (const Arg *arg : args.filtered(OPT_mllvm)) {
+      StringRef opt = arg->getValue();
+      if (opt == "-cs-profile-generate" || opt == "--cs-profile-generate") {
+        config->csProfileGenerate = true;
+        continue;
+      }
+      if (opt.consume_front("-cs-profile-path=") ||
+          opt.consume_front("--cs-profile-path=")) {
+        if (!args.hasArg(OPT_cs_profile_path))
+          config->csProfilePath = opt;
+        continue;
+      }
       parseClangOption(arg->getValue(), arg->getSpelling());
       config->mllvmOpts.emplace_back(arg->getValue());
     }
