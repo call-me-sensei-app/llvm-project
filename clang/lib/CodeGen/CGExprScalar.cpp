@@ -4751,44 +4751,68 @@ static Value* tryEmitFMulAdd(const BinOpInfo &op,
   // We have a potentially fusable op. Look for a mul on one of the operands.
   // Also, make sure that the mul result isn't used directly. In that case,
   // there's no point creating a muladd operation.
-  if (auto *LHSBinOp = dyn_cast<llvm::BinaryOperator>(LHS)) {
-    if (LHSBinOp->getOpcode() == llvm::Instruction::FMul &&
-        (LHSBinOp->use_empty() || NegLHS)) {
-      // If we looked through fneg, erase it.
-      if (NegLHS)
-        cast<llvm::Instruction>(op.LHS)->eraseFromParent();
-      return buildFMulAdd(LHSBinOp, op.RHS, CGF, Builder, NegLHS, isSub);
-    }
+  auto *LHSBinOp = dyn_cast<llvm::BinaryOperator>(LHS);
+  auto *RHSBinOp = dyn_cast<llvm::BinaryOperator>(RHS);
+  bool CanFuseLHS = LHSBinOp &&
+                    LHSBinOp->getOpcode() == llvm::Instruction::FMul &&
+                    (LHSBinOp->use_empty() || NegLHS);
+  bool CanFuseRHS = RHSBinOp &&
+                    RHSBinOp->getOpcode() == llvm::Instruction::FMul &&
+                    (RHSBinOp->use_empty() || NegRHS);
+  // For `a * b - c * d` under -ffp-contract=on, prefer fusing the subtracted
+  // RHS (`fmuladd(-c, d, a * b)`) over the LHS (`fmuladd(a, b, -(c * d))`).
+  // Both contractions are equally permitted by FP_CONTRACT=on, and keeping the
+  // addend positive avoids negating an FMul (e.g. AArch64 NEON lacks vector
+  // FNMUL and otherwise lowers `-(c * d)` to `movi -0.0; fmls` before `fmla`,
+  // whereas `fmuladd(-c, d, a * b)` lowers directly to `fmul; fmls`).
+  if (isSub && !NegLHS && CanFuseRHS) {
+    if (NegRHS)
+      cast<llvm::Instruction>(op.RHS)->eraseFromParent();
+    return buildFMulAdd(RHSBinOp, op.LHS, CGF, Builder, isSub ^ NegRHS, false);
   }
-  if (auto *RHSBinOp = dyn_cast<llvm::BinaryOperator>(RHS)) {
-    if (RHSBinOp->getOpcode() == llvm::Instruction::FMul &&
-        (RHSBinOp->use_empty() || NegRHS)) {
-      // If we looked through fneg, erase it.
-      if (NegRHS)
-        cast<llvm::Instruction>(op.RHS)->eraseFromParent();
-      return buildFMulAdd(RHSBinOp, op.LHS, CGF, Builder, isSub ^ NegRHS, false);
-    }
+  if (CanFuseLHS) {
+    // If we looked through fneg, erase it.
+    if (NegLHS)
+      cast<llvm::Instruction>(op.LHS)->eraseFromParent();
+    return buildFMulAdd(LHSBinOp, op.RHS, CGF, Builder, NegLHS, isSub);
+  }
+  if (CanFuseRHS) {
+    // If we looked through fneg, erase it.
+    if (NegRHS)
+      cast<llvm::Instruction>(op.RHS)->eraseFromParent();
+    return buildFMulAdd(RHSBinOp, op.LHS, CGF, Builder, isSub ^ NegRHS, false);
   }
 
-  if (auto *LHSBinOp = dyn_cast<llvm::CallBase>(LHS)) {
-    if (LHSBinOp->getIntrinsicID() ==
-            llvm::Intrinsic::experimental_constrained_fmul &&
-        (LHSBinOp->use_empty() || NegLHS)) {
-      // If we looked through fneg, erase it.
-      if (NegLHS)
-        cast<llvm::Instruction>(op.LHS)->eraseFromParent();
-      return buildFMulAdd(LHSBinOp, op.RHS, CGF, Builder, NegLHS, isSub);
-    }
+  auto *LHSConstrained = dyn_cast<llvm::CallBase>(LHS);
+  auto *RHSConstrained = dyn_cast<llvm::CallBase>(RHS);
+  bool CanFuseLHSConstrained =
+      LHSConstrained &&
+      LHSConstrained->getIntrinsicID() ==
+          llvm::Intrinsic::experimental_constrained_fmul &&
+      (LHSConstrained->use_empty() || NegLHS);
+  bool CanFuseRHSConstrained =
+      RHSConstrained &&
+      RHSConstrained->getIntrinsicID() ==
+          llvm::Intrinsic::experimental_constrained_fmul &&
+      (RHSConstrained->use_empty() || NegRHS);
+  if (isSub && !NegLHS && CanFuseRHSConstrained) {
+    if (NegRHS)
+      cast<llvm::Instruction>(op.RHS)->eraseFromParent();
+    return buildFMulAdd(RHSConstrained, op.LHS, CGF, Builder, isSub ^ NegRHS,
+                        false);
   }
-  if (auto *RHSBinOp = dyn_cast<llvm::CallBase>(RHS)) {
-    if (RHSBinOp->getIntrinsicID() ==
-            llvm::Intrinsic::experimental_constrained_fmul &&
-        (RHSBinOp->use_empty() || NegRHS)) {
-      // If we looked through fneg, erase it.
-      if (NegRHS)
-        cast<llvm::Instruction>(op.RHS)->eraseFromParent();
-      return buildFMulAdd(RHSBinOp, op.LHS, CGF, Builder, isSub ^ NegRHS, false);
-    }
+  if (CanFuseLHSConstrained) {
+    // If we looked through fneg, erase it.
+    if (NegLHS)
+      cast<llvm::Instruction>(op.LHS)->eraseFromParent();
+    return buildFMulAdd(LHSConstrained, op.RHS, CGF, Builder, NegLHS, isSub);
+  }
+  if (CanFuseRHSConstrained) {
+    // If we looked through fneg, erase it.
+    if (NegRHS)
+      cast<llvm::Instruction>(op.RHS)->eraseFromParent();
+    return buildFMulAdd(RHSConstrained, op.LHS, CGF, Builder, isSub ^ NegRHS,
+                        false);
   }
 
   return nullptr;
