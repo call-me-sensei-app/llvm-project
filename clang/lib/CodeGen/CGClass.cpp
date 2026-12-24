@@ -2808,7 +2808,10 @@ bool CodeGenFunction::isZeroOffsetPrimaryBase(const ASTContext &Ctx,
     const ASTRecordLayout &Layout = Ctx.getASTRecordLayout(Cur);
     if (Layout.isPrimaryBaseVirtual())
       return false;
-    Cur = Layout.getPrimaryBase();
+    const CXXRecordDecl *Next = Layout.getPrimaryBase();
+    if (!Next || !Layout.getBaseClassOffset(Next).isZero())
+      return false;
+    Cur = Next;
   }
   return false;
 }
@@ -3057,7 +3060,8 @@ public:
     if (isa<OpaqueValueExpr>(S) || isa<ArrayInitLoopExpr>(S) ||
         isa<PseudoObjectExpr>(S) || isa<BlockExpr>(S) ||
         isa<CapturedStmt>(S) || isa<AsmStmt>(S) ||
-        isa<CoroutineBodyStmt>(S) || isa<OMPExecutableDirective>(S)) {
+        isa<CoroutineBodyStmt>(S) || isa<CoroutineSuspendExpr>(S) ||
+        isa<CoreturnStmt>(S) || isa<OMPExecutableDirective>(S)) {
       Unsafe = true;
       return false;
     }

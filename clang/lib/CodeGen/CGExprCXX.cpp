@@ -261,10 +261,11 @@ RValue CodeGenFunction::EmitCXXMemberOrOperatorMemberCallExpr(
         const CXXRecordDecl *BaseClass = getCXXRecord(Base);
         GVALinkage ResolvedLinkage =
             getContext().GetGVALinkageForFunction(Resolved);
+        const FunctionDecl *Def = nullptr;
         bool CanEmitResolvedDirectly =
-            Resolved->hasBody() &&
+            Resolved->hasBody(Def) &&
             (Resolved->isUsed() ||
-             (!Resolved->isImplicit() && !Resolved->isDefaulted() &&
+             (!Resolved->isImplicit() && !Def->isDefaulted() &&
               !Resolved->isTemplated() &&
               !Resolved->getInstantiatedFromMemberFunction() &&
               !Resolved->isFunctionTemplateSpecialization() &&

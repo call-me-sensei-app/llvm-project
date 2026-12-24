@@ -1,6 +1,8 @@
 ; RUN: opt -passes=loop-vectorize -mtriple=arm64-apple-macosx -mcpu=apple-m1 -S %s | FileCheck %s
 ; RUN: opt -passes=loop-vectorize -mtriple=arm64-apple-macosx -mcpu=apple-m1 -max-interleave-group-factor=4 -force-vector-width=4 -S %s | FileCheck %s --check-prefix=MAX4
 ; RUN: opt -passes=loop-vectorize -mtriple=aarch64-unknown-linux-gnu -mattr=+sve -aarch64-sve-vector-bits-min=256 -S %s | FileCheck %s --check-prefix=SVEFIXED
+; RUN: opt -passes=loop-vectorize -mtriple=aarch64-unknown-linux-gnu -force-vector-width=4 -S %s | FileCheck %s --check-prefix=NONEON
+; RUN: opt -passes=loop-vectorize -mtriple=aarch64-unknown-linux-gnu -mattr=+sve,+sme -enable-fixedwidth-autovec-in-streaming-mode -force-vector-width=4 -S %s | FileCheck %s --check-prefix=SME
 
 ; SVEFIXED-NOT: trn.lo01
 ; SVEFIXED-NOT: trn.row0
@@ -565,3 +567,130 @@ latch:
 exit:
   ret void
 }
+
+; Negative: When NEON is disabled (-neon), preferTransposedInterleavedStore
+; MUST remain off even when VF=4 is forced.
+define void @stride16_mat4_store_no_neon(ptr noalias align 16 %dst, ptr noalias readonly %src, i64 %n) #0 {
+; CHECK-LABEL: define void @stride16_mat4_store_no_neon(
+; CHECK-NOT:     trn.lo01
+; CHECK-NOT:     trn.row0
+; CHECK-NOT:     store <4 x float>
+; NONEON-LABEL: define void @stride16_mat4_store_no_neon(
+; NONEON-NOT:     trn.lo01
+; NONEON-NOT:     trn.row0
+; NONEON-NOT:     store <4 x float>
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds float, ptr %src, i64 %i
+  %v = load float, ptr %p, align 4
+  %v1 = fadd float %v, 1.0
+  %v2 = fadd float %v, 2.0
+  %v3 = fadd float %v, 3.0
+  %base = getelementptr inbounds [16 x float], ptr %dst, i64 %i
+  %g1 = getelementptr inbounds i8, ptr %base, i64 4
+  %g2 = getelementptr inbounds i8, ptr %base, i64 8
+  %g3 = getelementptr inbounds i8, ptr %base, i64 12
+  %g4 = getelementptr inbounds i8, ptr %base, i64 16
+  %g5 = getelementptr inbounds i8, ptr %base, i64 20
+  %g6 = getelementptr inbounds i8, ptr %base, i64 24
+  %g7 = getelementptr inbounds i8, ptr %base, i64 28
+  %g8 = getelementptr inbounds i8, ptr %base, i64 32
+  %g9 = getelementptr inbounds i8, ptr %base, i64 36
+  %g10 = getelementptr inbounds i8, ptr %base, i64 40
+  %g11 = getelementptr inbounds i8, ptr %base, i64 44
+  %g12 = getelementptr inbounds i8, ptr %base, i64 48
+  %g13 = getelementptr inbounds i8, ptr %base, i64 52
+  %g14 = getelementptr inbounds i8, ptr %base, i64 56
+  %g15 = getelementptr inbounds i8, ptr %base, i64 60
+  store float %v, ptr %base, align 16
+  store float %v1, ptr %g1, align 4
+  store float %v2, ptr %g2, align 8
+  store float 0.0, ptr %g3, align 4
+  store float %v3, ptr %g4, align 16
+  store float %v, ptr %g5, align 4
+  store float %v1, ptr %g6, align 8
+  store float 0.0, ptr %g7, align 4
+  store float %v2, ptr %g8, align 16
+  store float %v3, ptr %g9, align 4
+  store float %v, ptr %g10, align 8
+  store float 0.0, ptr %g11, align 4
+  store float %v1, ptr %g12, align 16
+  store float %v2, ptr %g13, align 4
+  store float %v3, ptr %g14, align 8
+  store float 1.0, ptr %g15, align 4
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+; Negative: Streaming SVE mode (+sme, aarch64_pstate_sm_enabled) disables NEON,
+; so preferTransposedInterleavedStore MUST remain off even when fixed-width
+; autovectorization is forced in streaming mode.
+define void @stride16_mat4_store_streaming_sme(ptr noalias align 16 %dst, ptr noalias readonly %src, i64 %n) #1 {
+; CHECK-LABEL: define void @stride16_mat4_store_streaming_sme(
+; CHECK-NOT:     trn.lo01
+; CHECK-NOT:     trn.row0
+; CHECK-NOT:     store <4 x float>
+; SME-LABEL: define void @stride16_mat4_store_streaming_sme(
+; SME-NOT:     trn.lo01
+; SME-NOT:     trn.row0
+; SME-NOT:     store <4 x float>
+; SME-NOT:     store <64 x float>
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %p = getelementptr inbounds float, ptr %src, i64 %i
+  %v = load float, ptr %p, align 4
+  %v1 = fadd float %v, 1.0
+  %v2 = fadd float %v, 2.0
+  %v3 = fadd float %v, 3.0
+  %base = getelementptr inbounds [16 x float], ptr %dst, i64 %i
+  %g1 = getelementptr inbounds i8, ptr %base, i64 4
+  %g2 = getelementptr inbounds i8, ptr %base, i64 8
+  %g3 = getelementptr inbounds i8, ptr %base, i64 12
+  %g4 = getelementptr inbounds i8, ptr %base, i64 16
+  %g5 = getelementptr inbounds i8, ptr %base, i64 20
+  %g6 = getelementptr inbounds i8, ptr %base, i64 24
+  %g7 = getelementptr inbounds i8, ptr %base, i64 28
+  %g8 = getelementptr inbounds i8, ptr %base, i64 32
+  %g9 = getelementptr inbounds i8, ptr %base, i64 36
+  %g10 = getelementptr inbounds i8, ptr %base, i64 40
+  %g11 = getelementptr inbounds i8, ptr %base, i64 44
+  %g12 = getelementptr inbounds i8, ptr %base, i64 48
+  %g13 = getelementptr inbounds i8, ptr %base, i64 52
+  %g14 = getelementptr inbounds i8, ptr %base, i64 56
+  %g15 = getelementptr inbounds i8, ptr %base, i64 60
+  store float %v, ptr %base, align 16
+  store float %v1, ptr %g1, align 4
+  store float %v2, ptr %g2, align 8
+  store float 0.0, ptr %g3, align 4
+  store float %v3, ptr %g4, align 16
+  store float %v, ptr %g5, align 4
+  store float %v1, ptr %g6, align 8
+  store float 0.0, ptr %g7, align 4
+  store float %v2, ptr %g8, align 16
+  store float %v3, ptr %g9, align 4
+  store float %v, ptr %g10, align 8
+  store float 0.0, ptr %g11, align 4
+  store float %v1, ptr %g12, align 16
+  store float %v2, ptr %g13, align 4
+  store float %v3, ptr %g14, align 8
+  store float 1.0, ptr %g15, align 4
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret void
+}
+
+attributes #0 = { "target-features"="-neon" }
+attributes #1 = { "target-features"="+sve,+sme" "aarch64_pstate_sm_enabled" }

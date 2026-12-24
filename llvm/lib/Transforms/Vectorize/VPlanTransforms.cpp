@@ -3034,14 +3034,24 @@ static bool areCheckedStridedWritesDisjointInVectorLoop(
       SE.computeConstantDifference(AR2->getStart(), AR1->getStart());
   if (!Diff)
     return false;
-  unsigned BW = std::max(Diff->getBitWidth(), 64u) + 1;
-  APInt D = Diff->sext(BW);
+  unsigned BW = std::max(Diff->getBitWidth(), 64u) + 2;
   APInt Mod(BW, C);
-  APInt R = D.srem(Mod);
-  if (R.isNegative())
-    R += Mod;
-  uint64_t Rem = R.getZExtValue();
-  return Rem >= Size1 && (C - Rem) >= Size2;
+  auto IsDisjointForDiff = [&](const APInt &D) {
+    APInt R = D.srem(Mod);
+    if (R.isNegative())
+      R += Mod;
+    uint64_t Rem = R.getZExtValue();
+    return Rem >= Size1 && (C - Rem) >= Size2;
+  };
+  APInt DPos = Diff->zext(BW);
+  if (!IsDisjointForDiff(DPos))
+    return false;
+  if (!isPowerOf2_64(C)) {
+    APInt DNeg = DPos - APInt::getOneBitSet(BW, Diff->getBitWidth());
+    if (!IsDisjointForDiff(DNeg))
+      return false;
+  }
+  return true;
 }
 
 void VPlanTransforms::forwardSameIterationStores(
@@ -3110,7 +3120,7 @@ void VPlanTransforms::forwardSameIterationStores(
       return false;
     uint64_t AbsStep =
         (*StepVal < 0) ? uint64_t(-*StepVal) : uint64_t(*StepVal);
-    return AbsStep >= AccessSize;
+    return AccessSize != 0 && AbsStep >= AccessSize;
   };
 
   auto areWritesDisjointInVectorLoop = [&](const StoreInst *PrevSI,

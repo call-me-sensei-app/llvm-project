@@ -6355,7 +6355,7 @@ InstructionCost AArch64TTIImpl::getInterleavedMemoryOpCost(
   // registers are lowered directly in VPlan as (Factor / VF) independent
   // VF x VF transposes followed by VF aligned SubVecTy stores.
   if (Opcode == Instruction::Store && !VecTy->isScalableTy() &&
-      Indices.size() == Factor) {
+      !UseMaskForCond && !UseMaskForGaps && Indices.size() == Factor) {
     ElementCount EC = VecVTy->getElementCount();
     if (EC.isKnownMultipleOf(Factor)) {
       unsigned VF = EC.getFixedValue() / Factor;
@@ -6381,7 +6381,8 @@ InstructionCost AArch64TTIImpl::getInterleavedMemoryOpCost(
 bool AArch64TTIImpl::preferTransposedInterleavedStore(unsigned Factor,
                                                       ElementCount VF,
                                                       Type *ElemTy) const {
-  if (VF.isScalable() || Factor <= TLI->getMaxSupportedInterleaveFactor())
+  if (!ST->isNeonAvailable() || VF.isScalable() ||
+      Factor <= TLI->getMaxSupportedInterleaveFactor())
     return false;
   unsigned FixedVF = VF.getFixedValue();
   if ((FixedVF != 2 && FixedVF != 4) || (Factor % FixedVF != 0))

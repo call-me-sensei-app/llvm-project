@@ -35,8 +35,8 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
-#include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/LoopIterator.h"
 #include "llvm/Analysis/MemorySSA.h"
@@ -392,7 +392,8 @@ static BasicBlock *getColdClobberingTarget(const CondBrInst &BI) {
   for (Instruction &I : *ColdSucc) {
     auto *CI = dyn_cast<CallInst>(&I);
     if (CI && CI->mayWriteToMemory() && !isa<DbgInfoIntrinsic>(CI) &&
-        !CI->isLifetimeStartOrEnd())
+        !CI->isLifetimeStartOrEnd() && !CI->doesNotReturn() &&
+        !CI->onlyAccessesInaccessibleMemory())
       return ColdSucc;
   }
   return nullptr;
@@ -403,7 +404,8 @@ static BasicBlock *getColdClobberingTarget(const CondBrInst &BI) {
 /// single-predecessor target contains a may-write call (e.g. vector growth
 /// slow paths).
 static bool hasColdCallLoopSplitCandidate(Function &F) {
-  if (!getScalarOptions(F).enable_cold_call_loop_split || F.hasOptSize())
+  if (F.isPresplitCoroutine() ||
+      !getScalarOptions(F).enable_cold_call_loop_split || F.hasOptSize())
     return false;
   for (BasicBlock &BB : F) {
     if (auto *BI = dyn_cast<CondBrInst>(BB.getTerminator()))
@@ -440,6 +442,8 @@ static MDNode *cloneLoopMetadataForOuterLoop(MDNode *OrigLoopID,
   return NewID;
 }
 
+static constexpr unsigned MaxColdSplitAAQueries = 1024;
+
 /// Hoist loop-invariant loads and pure instructions out of \p InnerL into its
 /// preheader \p OuterHeader when no instruction inside \p InnerL may clobber.
 static bool hoistInvariantInstsFromInnerLoop(Loop &InnerL,
@@ -447,8 +451,8 @@ static bool hoistInvariantInstsFromInnerLoop(Loop &InnerL,
                                              LoopInfo &LI, DominatorTree &DT,
                                              AAResults &AA) {
   BasicBlock *Header = InnerL.getHeader();
-  BasicBlock *Latch = InnerL.getLoopLatch();
-  if (!Header || !Latch || OuterHeader != InnerL.getLoopPreheader())
+  if (!Header || !InnerL.getLoopLatch() ||
+      OuterHeader != InnerL.getLoopPreheader())
     return false;
 
   SmallVector<Instruction *, 16> MemWriters;
@@ -476,6 +480,7 @@ static bool hoistInvariantInstsFromInnerLoop(Loop &InnerL,
   RPO.perform(&LI);
 
   bool AnyHoisted = false;
+  unsigned AAQueries = 0;
   Instruction *InsertPt = OuterHeader->getTerminator();
   for (unsigned Iter = 0; Iter < 8; ++Iter) {
     // Keep BatchAA scoped to the read-only query phase of each round (no IR
@@ -504,9 +509,18 @@ static bool hoistInvariantInstsFromInnerLoop(Loop &InnerL,
               Loc.AATags.Scope = nullptr;
               Loc.AATags.NoAlias = nullptr;
             }
-            bool Clobbered = any_of(MemWriters, [&](Instruction *W) {
-              return isModSet(BatchAA.getModRefInfo(W, Loc));
-            });
+            bool Clobbered = false;
+            for (Instruction *W : MemWriters) {
+              if (AAQueries >= MaxColdSplitAAQueries) {
+                Clobbered = true;
+                break;
+              }
+              ++AAQueries;
+              if (isModSet(BatchAA.getModRefInfo(W, Loc))) {
+                Clobbered = true;
+                break;
+              }
+            }
             if (Clobbered)
               continue;
             ToHoist.push_back({LoadI, Guaranteed});
@@ -611,8 +625,10 @@ static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
   }
 
   // Match Header condition: Body is taken iff `IV <u InvSz`.
+  // Require single use so HdrCmp cannot survive observing unfrozen InvSz
+  // after HdrBI is rewritten in terms of FrozenSz.
   auto *HdrCmp = dyn_cast<ICmpInst>(HdrBI->getCondition());
-  if (!HdrCmp)
+  if (!HdrCmp || !HdrCmp->hasOneUse())
     return false;
   ICmpInst::Predicate BodyPred =
       TrapOnTrue ? HdrCmp->getInversePredicate() : HdrCmp->getPredicate();
@@ -655,8 +671,10 @@ static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
     return false;
   }
 
+  // Require single use so LatchCmp cannot survive observing unfrozen InvBound
+  // after LatchBI is rewritten in terms of FrozenBound / Limit.
   auto *LatchCmp = dyn_cast<ICmpInst>(LatchBI->getCondition());
-  if (!LatchCmp)
+  if (!LatchCmp || !LatchCmp->hasOneUse())
     return false;
   ICmpInst::Predicate ExitPred =
       ExitOnTrue ? LatchCmp->getPredicate() : LatchCmp->getInversePredicate();
@@ -773,8 +791,10 @@ static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
     HdrB.SetCurrentDebugLocation(HdrDL);
     HdrB.CreateBr(Body);
     HdrBI->eraseFromParent();
-    if (HdrCmp->use_empty())
+    if (HdrCmp->use_empty()) {
+      salvageDebugInfo(*HdrCmp);
       HdrCmp->eraseFromParent();
+    }
   }
 
   // 3. Tighten latch exit to Limit using `IVNext <u Limit` (exact since
@@ -796,8 +816,10 @@ static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
       setFittedBranchWeights(*NewLatchBI, {ContW, ExitW}, /*IsExpected=*/false);
     }
     LatchBI->eraseFromParent();
-    if (LatchCmp->use_empty())
+    if (LatchCmp->use_empty()) {
+      salvageDebugInfo(*LatchCmp);
       LatchCmp->eraseFromParent();
+    }
   }
   {
     // CheckExit is only entered when IVNext == Limit, so IVNext == FrozenBound
@@ -823,8 +845,11 @@ static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
 /// fast loop, then hoisting newly invariant loads and narrowing invariant
 /// header trap exits.
 static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
-                                       DominatorTree &DT, AAResults &AA,
-                                       LoopAnalysisManager *LAM) {
+                                       DominatorTree &DT,
+                                       FunctionAnalysisManager &FAM) {
+  if (F.isPresplitCoroutine())
+    return false;
+
   SmallVector<Loop *, 4> CandidateLoops;
   SmallPtrSet<BasicBlock *, 8> ProcessedHeaders;
   auto EnqueueCandidates = [&]() {
@@ -855,18 +880,19 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
     SmallPtrSet<BasicBlock *, 4> ColdEntries;
     for (BasicBlock *BB : L->blocks()) {
       Instruction *Term = BB->getTerminator();
-      if (BB->hasAddressTaken() ||
-          isa<InvokeInst, IndirectBrInst, CallBrInst, CatchSwitchInst>(Term)) {
+      if (BB->hasAddressTaken() || BB->isEHPad() ||
+          Term->isSpecialTerminator() || isa<IndirectBrInst>(Term)) {
         UnsafeLoop = true;
         break;
       }
       for (Instruction &I : *BB) {
-        if (isa<AllocaInst, FuncletPadInst>(&I) || I.getType()->isTokenTy()) {
+        if (isa<AllocaInst, FuncletPadInst>(&I) ||
+            I.getType()->isTokenLikeTy()) {
           UnsafeLoop = true;
           break;
         }
         if (auto *CB = dyn_cast<CallBase>(&I)) {
-          if (CB->isConvergent()) {
+          if (CB->isConvergent() || CB->hasFnAttr(Attribute::ReturnsTwice)) {
             UnsafeLoop = true;
             break;
           }
@@ -993,12 +1019,8 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
       for (Instruction &I : *T) {
         if (isa<DbgInfoIntrinsic>(&I))
           continue;
-        if (isa<AllocaInst>(&I)) {
-          UnsafeLoop = true;
-          break;
-        }
         if (auto *CB = dyn_cast<CallBase>(&I)) {
-          if (CB->cannotDuplicate() || CB->isConvergent()) {
+          if (CB->cannotDuplicate() || CB->isInlineAsm()) {
             UnsafeLoop = true;
             break;
           }
@@ -1043,6 +1065,7 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
     // CFG mutations.
     bool HasProfitableLoad = false;
     {
+      AAResults &AA = FAM.getResult<AAManager>(F);
       BatchAAResults BatchAA(AA);
       SmallVector<Instruction *, 16> HotWriters, ColdWriters;
       bool HotHasLoopLocalAliasScopes = false;
@@ -1069,6 +1092,8 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
           break;
       }
 
+      unsigned AAQueries = 0;
+      bool BudgetExhausted = false;
       Instruction *PreTerm = Preheader->getTerminator();
       for (BasicBlock *BB : HotBlocks) {
         for (Instruction &I : *BB) {
@@ -1085,20 +1110,43 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
             Loc.AATags.Scope = nullptr;
             Loc.AATags.NoAlias = nullptr;
           }
-          bool HotClobbers = any_of(HotWriters, [&](Instruction *W) {
-            return isModSet(BatchAA.getModRefInfo(W, Loc));
-          });
+          bool HotClobbers = false;
+          for (Instruction *W : HotWriters) {
+            if (AAQueries >= MaxColdSplitAAQueries) {
+              BudgetExhausted = true;
+              HotClobbers = true;
+              break;
+            }
+            ++AAQueries;
+            if (isModSet(BatchAA.getModRefInfo(W, Loc))) {
+              HotClobbers = true;
+              break;
+            }
+          }
+          if (BudgetExhausted)
+            break;
           if (HotClobbers)
             continue;
-          bool ColdClobbers = any_of(ColdWriters, [&](Instruction *W) {
-            return isModSet(BatchAA.getModRefInfo(W, Loc));
-          });
+          bool ColdClobbers = false;
+          for (Instruction *W : ColdWriters) {
+            if (AAQueries >= MaxColdSplitAAQueries) {
+              BudgetExhausted = true;
+              break;
+            }
+            ++AAQueries;
+            if (isModSet(BatchAA.getModRefInfo(W, Loc))) {
+              ColdClobbers = true;
+              break;
+            }
+          }
+          if (BudgetExhausted)
+            break;
           if (ColdClobbers) {
             HasProfitableLoad = true;
             break;
           }
         }
-        if (HasProfitableLoad)
+        if (HasProfitableLoad || BudgetExhausted)
           break;
       }
     }
@@ -1208,8 +1256,10 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
       }
     }
 
-    // 4. Remap operands and debug records inside cloned ColdTailBlocks.
-    remapInstructionsInBlocks(ColdTailBlocks, VMap);
+    // 4. Remap operands and debug records inside cloned ColdTailBlocks and
+    //    register any cloned llvm.assume intrinsics in AssumptionCache.
+    AssumptionCache *AC = FAM.getCachedResult<AssumptionAnalysis>(F);
+    remapInstructionsInBlocks(ColdTailBlocks, VMap, AC);
 
     // 5. Rewire ColdLatch backedge from Header -> OuterHeader with distinct
     //    llvm.loop metadata, and populate OuterHeader PHIs.
@@ -1229,14 +1279,17 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
       OuterPN->addIncoming(ColdLatchVal, ColdLatch);
     }
 
-    // 6. Rebuild DT & LI (clearing any LoopAnalysisManager entries keyed by
-    //    old Loop* before releasing LoopInfo), form LCSSA, hoist invariant
-    //    loads into OuterHeader, and narrow any invariant header trap exit in
-    //    the new inner loop!
+    // 6. Invalidate stale dependent analyses (including ScalarEvolution,
+    //    SCEVAA/AAManager, and LoopAnalysisManagerFunctionProxy) BEFORE
+    //    LI.releaseMemory() while old Loop* objects are still live, rebuild
+    //    DT & LI, form LCSSA, re-fetch fresh AA, hoist invariant loads into
+    //    OuterHeader, and narrow any invariant header trap exit in the new
+    //    inner loop!
     auto RebuildLoopState = [&]() {
-      if (LAM)
-        for (Loop *OldL : LI.getLoopsInPreorder())
-          LAM->clear(*OldL, "<possibly invalidated loop>");
+      PreservedAnalyses PA;
+      PA.preserve<DominatorTreeAnalysis>();
+      PA.preserve<LoopAnalysis>();
+      FAM.invalidate(F, PA);
       DT.recalculate(F);
       assert(DT.verify(DominatorTree::VerificationLevel::Fast) &&
              "DominatorTree invalid after cold-call loop split");
@@ -1254,9 +1307,17 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
     };
     RebuildLoopState();
     if (Loop *InnerL = LI.getLoopFor(Header)) {
-      hoistInvariantInstsFromInnerLoop(*InnerL, OuterHeader, LI, DT, AA);
-      if (narrowInvariantTrapExit(*InnerL, DT))
+      AAResults &FreshAA = FAM.getResult<AAManager>(F);
+      bool Hoisted = hoistInvariantInstsFromInnerLoop(*InnerL, OuterHeader, LI,
+                                                      DT, FreshAA);
+      if (narrowInvariantTrapExit(*InnerL, DT)) {
         RebuildLoopState();
+      } else if (Hoisted) {
+        PreservedAnalyses PA;
+        PA.preserve<DominatorTreeAnalysis>();
+        PA.preserve<LoopAnalysis>();
+        FAM.invalidate(F, PA);
+      }
     }
 
     ++NumColdCallLoopsSplit;
@@ -1290,12 +1351,9 @@ PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
   }
 
   if (hasColdCallLoopSplitCandidate(F)) {
-    AAResults &AA = FAM.getResult<AAManager>(F);
     DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
-    auto *LAMProxy = FAM.getCachedResult<LoopAnalysisManagerFunctionProxy>(F);
-    LoopAnalysisManager *LAM = LAMProxy ? &LAMProxy->getManager() : nullptr;
-    if (splitColdCallLoopsAndHoist(F, LI, DT, AA, LAM)) {
+    if (splitColdCallLoopsAndHoist(F, LI, DT, FAM)) {
       Changed = true;
       CFGChanged = true;
     }

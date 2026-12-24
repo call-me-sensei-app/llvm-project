@@ -1,12 +1,20 @@
 ; RUN: opt -passes='loop-sink,verify<domtree>,verify<loops>,verify' -S %s | FileCheck %s
+; RUN: opt -aa-pipeline=scev-aa,basic-aa -passes='loop-sink,verify<domtree>,verify<loops>,verify' -S %s | FileCheck %s
+; RUN: opt -passes='require<assumptions>,loop-sink,print<assumptions>' -disable-output %s 2>&1 | FileCheck %s --check-prefix=ASSUME
 ; RUN: opt -passes='loop-sink,verify<domtree>,verify<loops>,verify' -enable-cold-call-loop-split=false -S %s | FileCheck %s --check-prefix=DISABLED
 
 ; DISABLED-NOT: .outer.hdr
 ; DISABLED-NOT: .coldtail
 
+@tls_var = thread_local global i64 0, align 8
+
 declare void @cold_grow(ptr, i32)
 declare void @conv_sync() convergent
+declare i32 @my_setjmp(ptr) returns_twice memory(inaccessiblemem: readwrite)
 declare void @llvm.trap()
+declare void @llvm.assume(i1)
+declare ptr @llvm.threadlocal.address.p0(ptr)
+declare i8 @llvm.coro.suspend(token, i1)
 declare void @llvm.experimental.noalias.scope.decl(metadata)
 declare i32 @llvm.cttz.i32(i32, i1 immarg)
 
@@ -647,6 +655,249 @@ latch:
 exit:
   %acc.lcssa = phi i32 [ %acc.next, %latch ]
   ret i32 %acc.lcssa
+}
+
+; Negative test 8: Multi-use HdrCmp with potentially-undef InvSz MUST NOT narrow
+; the trap exit (otherwise the surviving HdrCmp could observe unfrozen InvSz
+; inconsistently with the frozen preheader/latch bounds).
+; CHECK-LABEL: define i32 @neg_multi_use_hdrcmp_no_trap_narrow(
+; CHECK: header.outer.hdr:
+; CHECK:   %sz = load i64, ptr %sz_ptr
+; CHECK-NOT: trap.limit
+; CHECK: header:
+; CHECK:   %inbounds = icmp ult i64 %i, %sz
+; CHECK:   br i1 %inbounds, label %body, label %trap
+define i32 @neg_multi_use_hdrcmp_no_trap_narrow(ptr %sz_ptr, ptr %out_vec, i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc.next, %latch ]
+  %sz = load i64, ptr %sz_ptr, align 8
+  %inbounds = icmp ult i64 %i, %sz
+  br i1 %inbounds, label %body, label %trap
+
+trap:
+  call void @llvm.trap()
+  unreachable
+
+body:
+  %inb32 = zext i1 %inbounds to i32
+  %acc.b = add i32 %acc, %inb32
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  %acc.cold = add i32 %acc.b, 1
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %acc.b, %body ], [ %acc.cold, %cold ]
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i32 [ %acc.next, %latch ]
+  ret i32 %res
+}
+
+; Negative test 9: Multi-use LatchCmp with potentially-undef InvBound MUST NOT
+; narrow the trap exit.
+; CHECK-LABEL: define i32 @neg_multi_use_latchcmp_no_trap_narrow(
+; CHECK: header.outer.hdr:
+; CHECK:   %sz = load i64, ptr %sz_ptr
+; CHECK-NOT: trap.limit
+; CHECK: header:
+; CHECK:   %inbounds = icmp ult i64 %i, %sz
+; CHECK:   br i1 %inbounds, label %body, label %trap
+define i32 @neg_multi_use_latchcmp_no_trap_narrow(ptr %sz_ptr, ptr %out_vec, i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %acc = phi i32 [ 0, %entry ], [ %acc.next, %latch ]
+  %sz = load i64, ptr %sz_ptr, align 8
+  %inbounds = icmp ult i64 %i, %sz
+  br i1 %inbounds, label %body, label %trap
+
+trap:
+  call void @llvm.trap()
+  unreachable
+
+body:
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  %acc.cold = add i32 %acc, 1
+  br label %latch
+
+latch:
+  %acc.next = phi i32 [ %acc, %body ], [ %acc.cold, %cold ]
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  %done32 = zext i1 %done to i32
+  %acc.out = add i32 %acc.next, %done32
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i32 [ %acc.out, %latch ]
+  ret i32 %res
+}
+
+; Negative test 10: Presplit coroutine with llvm.threadlocal.address and
+; llvm.coro.suspend (marked inaccessiblemem so hot-path AA would otherwise
+; allow splitting) MUST NOT be split or have TLS hoisted across suspend.
+; CHECK-LABEL: define i64 @neg_presplit_coroutine(
+; CHECK-NOT: outer.hdr
+; CHECK-NOT: coldtail
+define i64 @neg_presplit_coroutine(ptr %inv_ptr, ptr %out_vec, i64 %n) presplitcoroutine {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum.next, %latch ]
+  %val = load i64, ptr %inv_ptr, align 8
+  %tls = call ptr @llvm.threadlocal.address.p0(ptr @tls_var)
+  %tval = load i64, ptr %tls, align 8
+  %sum1 = add i64 %sum, %val
+  %sum2 = add i64 %sum1, %tval
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  br label %latch
+
+latch:
+  %sum.next = phi i64 [ %sum2, %header ], [ %sum2, %cold ]
+  %susp = call i8 @llvm.coro.suspend(token none, i1 false) memory(inaccessiblemem: readwrite)
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i64 [ %sum.next, %latch ]
+  ret i64 %res
+}
+
+; Negative test 11: returns_twice (setjmp, marked inaccessiblemem so hot-path
+; AA would otherwise allow splitting) MUST NOT split.
+; CHECK-LABEL: define i64 @neg_returns_twice(
+; CHECK-NOT: outer.hdr
+; CHECK-NOT: coldtail
+define i64 @neg_returns_twice(ptr %inv_ptr, ptr %jmpbuf, ptr %out_vec, i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum.next, %latch ]
+  %val = load i64, ptr %inv_ptr, align 8
+  %sum1 = add i64 %sum, %val
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  br label %latch
+
+latch:
+  %sum.next = phi i64 [ %sum1, %header ], [ %sum1, %cold ]
+  %sj = call i32 @my_setjmp(ptr %jmpbuf) returns_twice
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i64 [ %sum.next, %latch ]
+  ret i64 %res
+}
+
+; Negative test 12: inline asm in SharedTailBlocks (marked memory(none) so
+; hot-path AA would otherwise allow splitting) MUST NOT split/duplicate.
+; CHECK-LABEL: define i64 @neg_inline_asm_in_tail(
+; CHECK-NOT: outer.hdr
+; CHECK-NOT: coldtail
+define i64 @neg_inline_asm_in_tail(ptr %inv_ptr, ptr %out_vec, i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum.next, %latch ]
+  %val = load i64, ptr %inv_ptr, align 8
+  %sum1 = add i64 %sum, %val
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  br label %latch
+
+latch:
+  %sum.next = phi i64 [ %sum1, %header ], [ %sum1, %cold ]
+  call void asm sideeffect "nop", ""() memory(none)
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i64 [ %sum.next, %latch ]
+  ret i64 %res
+}
+
+; Positive test 8: Cloned llvm.assume in SharedTailBlocks registers cleanly in
+; AssumptionCache and verifies under both basic-aa and scev-aa.
+; CHECK-LABEL: define i64 @split_with_assume_in_tail(
+; CHECK: header.outer.hdr:
+; CHECK:   %val = load i64, ptr %inv_ptr
+; CHECK: latch:
+; CHECK:   call void @llvm.assume(i1 %nz)
+; CHECK: latch.coldtail:
+; CHECK:   call void @llvm.assume(i1 %nz.coldtail)
+; ASSUME-LABEL: Cached assumptions for function: split_with_assume_in_tail
+; ASSUME-DAG:   %nz = icmp ne i64 %n, 0
+; ASSUME-DAG:   %nz.coldtail = icmp ne i64 %n, 0
+define i64 @split_with_assume_in_tail(ptr %inv_ptr, ptr %out_vec, i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %sum = phi i64 [ 0, %entry ], [ %sum.next, %latch ]
+  %val = load i64, ptr %inv_ptr, align 8
+  %sum1 = add i64 %sum, %val
+  %cond = icmp eq i64 %i, 777
+  br i1 %cond, label %cold, label %latch, !prof !0
+
+cold:
+  %i32 = trunc i64 %i to i32
+  call void @cold_grow(ptr %out_vec, i32 %i32)
+  br label %latch
+
+latch:
+  %sum.next = phi i64 [ %sum1, %header ], [ %sum1, %cold ]
+  %nz = icmp ne i64 %n, 0
+  call void @llvm.assume(i1 %nz)
+  %i.next = add nuw i64 %i, 1
+  %done = icmp eq i64 %i.next, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  %res = phi i64 [ %sum.next, %latch ]
+  ret i64 %res
 }
 
 ; CHECK-DAG: ![[PROF_HDR]] = !{!"branch_weights", i32 5000, i32 1}

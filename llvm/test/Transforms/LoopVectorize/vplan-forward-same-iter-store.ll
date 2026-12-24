@@ -205,3 +205,36 @@ loop:
 exit:
   ret void
 }
+
+; Negative 4: Non-power-of-2 stride (12 bytes = 3 floats) where 2^64 == 4 (mod 12),
+; so Diff = +4 (positive) and Diff - 2^64 == 0 (mod 12) (negative) disagree on
+; disjointness; MUST conservatively NOT forward across the second store.
+define void @neg_non_pow2_stride_mod_ambiguity(ptr noalias %arr, ptr noalias %out, i64 %n) {
+; CHECK-LABEL: define void @neg_non_pow2_stride_mod_ambiguity(
+; CHECK:       vector.body:
+; CHECK:         load float, ptr %{{.*}}
+; CHECK:       middle.block:
+;
+entry:
+  %cmp0 = icmp sgt i64 %n, 0
+  br i1 %cmp0, label %loop, label %exit
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %idx3 = mul nuw nsw i64 %i, 3
+  %p0 = getelementptr float, ptr %arr, i64 %idx3
+  %idx1 = add nuw nsw i64 %idx3, 1
+  %p1 = getelementptr float, ptr %arr, i64 %idx1
+  %v0 = uitofp i64 %i to float
+  store float %v0, ptr %p0, align 4
+  store float 5.000000e+00, ptr %p1, align 4
+  %r0 = load float, ptr %p0, align 4
+  %op = getelementptr inbounds float, ptr %out, i64 %i
+  store float %r0, ptr %op, align 4
+  %inc = add nuw nsw i64 %i, 1
+  %cond = icmp eq i64 %inc, %n
+  br i1 %cond, label %exit, label %loop
+
+exit:
+  ret void
+}
