@@ -105,6 +105,14 @@ public:
                                        const LocationSize NumBytes1,
                                        const SelectionDAG &DAG, bool &IsAlias);
 
+  // Overload taking a pre-matched BaseIndexOffset for Op0 to avoid repeatedly
+  // walking Op0's address tree across chain alias queries.
+  LLVM_ABI static bool computeAliasing(const BaseIndexOffset &BasePtr0,
+                                       const LocationSize NumBytes0,
+                                       const SDNode *Op1,
+                                       const LocationSize NumBytes1,
+                                       const SelectionDAG &DAG, bool &IsAlias);
+
   /// Parses tree in N for base, index, and fixed/scalable offsets.
   LLVM_ABI static BaseIndexOffset match(const SDNode *N,
                                         const SelectionDAG &DAG);

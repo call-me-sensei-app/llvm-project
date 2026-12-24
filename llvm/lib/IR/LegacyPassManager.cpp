@@ -1074,14 +1074,17 @@ void PMDataManager::collectRequiredAndUsedAnalyses(
 //
 void PMDataManager::initializeAnalysisImpl(Pass *P) {
   AnalysisUsage *AnUsage = TPM->findAnalysisUsage(P);
+  const AnalysisUsage::VectorType &ReqSet = AnUsage->getRequiredSet();
+  if (ReqSet.empty())
+    return;
 
-  for (const AnalysisID ID : AnUsage->getRequiredSet()) {
+  AnalysisResolver *AR = P->getResolver();
+  for (const AnalysisID ID : ReqSet) {
     Pass *Impl = findAnalysisPass(ID, true);
     if (!Impl)
       // This may be analysis pass that is initialized on the fly.
       // If that is not the case then it will raise an assert when it is used.
       continue;
-    AnalysisResolver *AR = P->getResolver();
     assert(AR && "Analysis Resolver is not set");
     AR->addAnalysisImplsPair(ID, Impl);
   }
@@ -1362,8 +1365,15 @@ bool FPPassManager::runOnFunction(Function &F) {
     FunctionSize = F.getInstructionCount();
   }
 
-  // Store name outside of loop to avoid redundant calls.
-  const StringRef Name = F.getName();
+  const bool DebugPass = PassDebugging != Disabled;
+  const bool HasPrintChanged = PrintChanged != ChangePrinter::None;
+  // Fetch function name lazily only when debugging, remarks, change-printing,
+  // or time-tracing is active.
+  const StringRef Name =
+      (DebugPass || HasPrintChanged || EmitICRemark ||
+       llvm::timeTraceProfilerEnabled())
+          ? F.getName()
+          : StringRef();
   llvm::TimeTraceScope FunctionScope("OptFunction", Name);
   SmallString<0> BeforeStr, AfterStr;
   for (unsigned Index = 0; Index < getNumContainedPasses(); ++Index) {
@@ -1375,8 +1385,10 @@ bool FPPassManager::runOnFunction(Function &F) {
     llvm::TimeTraceScope PassScope(
         "RunPass", [FP]() { return std::string(FP->getPassName()); });
 
-    dumpPassInfo(FP, EXECUTION_MSG, ON_FUNCTION_MSG, Name);
-    dumpRequiredSet(FP);
+    if (LLVM_UNLIKELY(DebugPass)) {
+      dumpPassInfo(FP, EXECUTION_MSG, ON_FUNCTION_MSG, Name);
+      dumpRequiredSet(FP);
+    }
 
     initializeAnalysisImpl(FP);
 
@@ -1384,7 +1396,7 @@ bool FPPassManager::runOnFunction(Function &F) {
     // the new pass manager) and passes with no registry info (pass managers and
     // unregistered infrastructure passes).
     StringRef PassID;
-    bool ReportChanged = PrintChanged != ChangePrinter::None;
+    bool ReportChanged = HasPrintChanged;
     bool IsInteresting = false, ShouldCaptureChanged = false;
     bool ShouldPrintChanged = false;
     if (ReportChanged) {
@@ -1446,10 +1458,12 @@ bool FPPassManager::runOnFunction(Function &F) {
                       IsInteresting, ShouldPrintChanged);
 
     Changed |= LocalChanged;
-    if (LocalChanged)
-      dumpPassInfo(FP, MODIFICATION_MSG, ON_FUNCTION_MSG, Name);
-    dumpPreservedSet(FP);
-    dumpUsedSet(FP);
+    if (LLVM_UNLIKELY(DebugPass)) {
+      if (LocalChanged)
+        dumpPassInfo(FP, MODIFICATION_MSG, ON_FUNCTION_MSG, Name);
+      dumpPreservedSet(FP);
+      dumpUsedSet(FP);
+    }
 
     verifyPreservedAnalysis(FP);
     if (LocalChanged)

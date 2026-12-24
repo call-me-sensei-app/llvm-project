@@ -917,6 +917,19 @@ struct DSEState {
   // Keep track of the sizes of underlying objects, which are queried for many
   // pairs of stores to the same object.
   DenseMap<const Value *, std::optional<TypeSize>> UnderlyingObjectSizes;
+  // Cache stripped pointers, underlying objects, and constant base offsets
+  // across repeated isOverwrite() queries. Non-void pointer values are retained
+  // in ToRemove until DSE finishes; tryFoldIntoCalloc() clears the cache on
+  // replaceAllUsesWith().
+  struct PtrOffsetInfo {
+    const Value *StrippedPtr = nullptr;
+    const Value *UnderlyingObj = nullptr;
+    const Value *BasePtr = nullptr;
+    APInt BaseOffset;
+    unsigned IdxWidth = 0;
+    bool HasBaseOffset = false;
+  };
+  DenseMap<const Value *, PtrOffsetInfo> PtrOffsetCache;
   // Keep track of blocks with throwing instructions not modeled in MemorySSA.
   SmallPtrSet<BasicBlock *, 16> ThrowingBlocks;
   // Keep track of blocks containing fallthrough `@llvm.coro.end.*` intrinsics.
@@ -954,6 +967,12 @@ struct DSEState {
 
   /// Return the size of the underlying object \p UO, if known.
   std::optional<TypeSize> getUnderlyingObjectSize(const Value *UO);
+
+  /// Return cached stripped pointer and underlying object for \p Ptr.
+  PtrOffsetInfo &getPtrInfo(const Value *Ptr);
+
+  /// Populate cached constant base pointer and offset for \p Ptr if needed.
+  void ensurePtrBaseOffset(const Value *Ptr);
 
   /// Return 'OW_Complete' if a store to the 'KillingLoc' location (by \p
   /// KillingI instruction) completely overwrites a store to the 'DeadLoc'
@@ -1204,6 +1223,27 @@ std::optional<TypeSize> DSEState::getUnderlyingObjectSize(const Value *UO) {
   return It->second;
 }
 
+DSEState::PtrOffsetInfo &DSEState::getPtrInfo(const Value *Ptr) {
+  auto [It, Inserted] = PtrOffsetCache.try_emplace(Ptr);
+  if (Inserted) {
+    const Value *Stripped = Ptr->stripPointerCasts();
+    It->second.StrippedPtr = Stripped;
+    It->second.UnderlyingObj = getUnderlyingObject(Stripped);
+  }
+  return It->second;
+}
+
+void DSEState::ensurePtrBaseOffset(const Value *Ptr) {
+  PtrOffsetInfo &Info = getPtrInfo(Ptr);
+  if (Info.HasBaseOffset)
+    return;
+  Info.IdxWidth = DL.getIndexTypeSizeInBits(Info.StrippedPtr->getType());
+  Info.BaseOffset = APInt(Info.IdxWidth, 0);
+  Info.BasePtr = Info.StrippedPtr->stripAndAccumulateConstantOffsets(
+      DL, Info.BaseOffset, /*AllowNonInbounds=*/true);
+  Info.HasBaseOffset = true;
+}
+
 OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
                                       const Instruction *DeadI,
                                       const MemoryLocation &KillingLoc,
@@ -1217,10 +1257,8 @@ OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
 
   LocationSize KillingLocSize =
       strengthenLocationSize(KillingI, KillingLoc.Size);
-  const Value *DeadPtr = DeadLoc.Ptr->stripPointerCasts();
-  const Value *KillingPtr = KillingLoc.Ptr->stripPointerCasts();
-  const Value *DeadUndObj = getUnderlyingObject(DeadPtr);
-  const Value *KillingUndObj = getUnderlyingObject(KillingPtr);
+  const Value *DeadUndObj = getPtrInfo(DeadLoc.Ptr).UnderlyingObj;
+  const Value *KillingUndObj = getPtrInfo(KillingLoc.Ptr).UnderlyingObj;
 
   // Check whether the killing store overwrites the whole object, in which
   // case the size/offset of the dead store does not matter.
@@ -1294,9 +1332,16 @@ OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
   if (DeadUndObj != KillingUndObj)
     return CheckAA();
 
+  // Populate cached base pointer and constant offset for both pointers before
+  // holding references into PtrOffsetCache.
+  ensurePtrBaseOffset(DeadLoc.Ptr);
+  ensurePtrBaseOffset(KillingLoc.Ptr);
+  const PtrOffsetInfo &DeadInfo = PtrOffsetCache.find(DeadLoc.Ptr)->second;
+  const PtrOffsetInfo &KillingInfo =
+      PtrOffsetCache.find(KillingLoc.Ptr)->second;
+
   // Offsets in different address spaces may wrap at different widths.
-  unsigned IdxWidth = DL.getIndexTypeSizeInBits(DeadPtr->getType());
-  if (IdxWidth != DL.getIndexTypeSizeInBits(KillingPtr->getType()))
+  if (DeadInfo.IdxWidth != KillingInfo.IdxWidth)
     return CheckAA();
 
   // Okay, we have stores to two completely different pointers.  Try to
@@ -1304,17 +1349,16 @@ OverwriteResult DSEState::isOverwrite(const Instruction *KillingI,
   // pointers are equal, then we can reason about the two stores.
   DeadOff = 0;
   KillingOff = 0;
-  APInt DeadBaseOff(IdxWidth, 0);
-  APInt KillingBaseOff(IdxWidth, 0);
-  const Value *DeadBasePtr = DeadPtr->stripAndAccumulateConstantOffsets(
-      DL, DeadBaseOff, /*AllowNonInbounds=*/true);
-  const Value *KillingBasePtr = KillingPtr->stripAndAccumulateConstantOffsets(
-      DL, KillingBaseOff, /*AllowNonInbounds=*/true);
+  const Value *DeadBasePtr = DeadInfo.BasePtr;
+  const Value *KillingBasePtr = KillingInfo.BasePtr;
 
   // If the base pointers still differ, we have two completely different
   // stores.
   if (DeadBasePtr != KillingBasePtr)
     return CheckAA();
+
+  const APInt &DeadBaseOff = DeadInfo.BaseOffset;
+  const APInt &KillingBaseOff = KillingInfo.BaseOffset;
 
   // The killing access completely overlaps the dead store if and only if
   // both start and end of the dead one is "inside" the killing one:
@@ -2345,6 +2389,8 @@ bool DSEState::tryFoldIntoCalloc(MemoryDef *Def, const Value *DefUO) {
   auto *NewAccessMD = cast<MemoryDef>(NewAccess);
   Updater.insertDef(NewAccessMD, /*RenameUses=*/true);
   Malloc->replaceAllUsesWith(Calloc);
+  PtrOffsetCache.clear();
+  UnderlyingObjectSizes.erase(Malloc);
   deleteDeadInstruction(Malloc);
   return true;
 }

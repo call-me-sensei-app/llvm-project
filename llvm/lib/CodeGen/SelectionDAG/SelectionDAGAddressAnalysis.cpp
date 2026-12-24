@@ -108,6 +108,16 @@ bool BaseIndexOffset::computeAliasing(const SDNode *Op0,
   BaseIndexOffset BasePtr0 = match(Op0, DAG);
   if (!BasePtr0.getBase().getNode())
     return false;
+  return computeAliasing(BasePtr0, NumBytes0, Op1, NumBytes1, DAG, IsAlias);
+}
+
+bool BaseIndexOffset::computeAliasing(const BaseIndexOffset &BasePtr0,
+                                      const LocationSize NumBytes0,
+                                      const SDNode *Op1,
+                                      const LocationSize NumBytes1,
+                                      const SelectionDAG &DAG, bool &IsAlias) {
+  if (!BasePtr0.getBase().getNode())
+    return false;
 
   BaseIndexOffset BasePtr1 = match(Op1, DAG);
   if (!BasePtr1.getBase().getNode())

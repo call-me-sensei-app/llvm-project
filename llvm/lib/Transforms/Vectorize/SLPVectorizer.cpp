@@ -38967,17 +38967,23 @@ bool SLPVectorizerPass::vectorizeChainsInBlock(
           const unsigned NumRegElts =
               std::max(2U, R.getMaxVecRegSize() /
                                R.getVectorElementSize(Candidates.front()));
-          SmallVector<Value *> Sorted(Candidates);
-          stable_sort(Sorted, [&](Value *V1, Value *V2) {
-            return PHICompare(V1, V2, /*PrefixFirst=*/true);
-          });
-          if (!equal(Sorted, Candidates) &&
-              Candidates.size() / NumRegElts == 1 &&
+          bool TriedOriginalMaxVF = false;
+          if (Candidates.size() / NumRegElts == 1 &&
               adjacent_find(Candidates, AreCompatiblePHIs) !=
-                  Candidates.end() &&
-              (tryToVectorizeList(Candidates, R, /*MaxVFOnly=*/true) ||
-               tryToVectorizeList(Sorted, R, /*MaxVFOnly=*/true)))
-            return true;
+                  Candidates.end()) {
+            SmallVector<Value *> Sorted(Candidates);
+            stable_sort(Sorted, [&](Value *V1, Value *V2) {
+              return PHICompare(V1, V2, /*PrefixFirst=*/true);
+            });
+            if (!equal(Sorted, Candidates)) {
+              TriedOriginalMaxVF = true;
+              if (tryToVectorizeList(Candidates, R, /*MaxVFOnly=*/true) ||
+                  tryToVectorizeList(Sorted, R, /*MaxVFOnly=*/true))
+                return true;
+            }
+          }
+          if (TriedOriginalMaxVF && MaxVFOnly)
+            return false;
           return tryToVectorizeList(Candidates, R, MaxVFOnly);
         },
         /*MaxVFOnly=*/true, R);

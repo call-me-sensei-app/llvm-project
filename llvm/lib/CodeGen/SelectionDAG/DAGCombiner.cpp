@@ -658,8 +658,20 @@ static const MDNode *getCommonMemCacheHint(const RangeT &Nodes) {
     void GatherAllAliases(SDNode *N, SDValue OriginalChain,
                           SmallVectorImpl<SDValue> &Aliases);
 
+    struct MemUseCharacteristics {
+      bool IsVolatile;
+      bool IsAtomic;
+      SDValue BasePtr;
+      int64_t Offset;
+      LocationSize NumBytes;
+      MachineMemOperand *MMO;
+    };
+    MemUseCharacteristics getMemUseCharacteristics(SDNode *N) const;
+
     /// Return true if there is any possibility that the two addresses overlap.
     bool mayAlias(SDNode *Op0, SDNode *Op1) const;
+    bool mayAlias(SDNode *Op0, const MemUseCharacteristics &MUC0,
+                  BaseIndexOffset &BIO0, bool &HasBIO0, SDNode *Op1) const;
 
     /// Walk up chain skipping non-aliasing memory nodes, looking for a better
     /// chain (aliasing node.)
@@ -2325,81 +2337,82 @@ SDValue DAGCombiner::visitTokenFactor(SDNode *N) {
   // another operand. In general we must climb to the EntryNode, but we can exit
   // early if we find all remaining work is associated with just one operand as
   // no further pruning is possible.
-
-  // List of nodes to search through and original Ops from which they originate.
-  SmallVector<std::pair<SDNode *, unsigned>, 8> Worklist;
-  SmallVector<unsigned, 8> OpWorkCount; // Count of work for each Op.
-  SmallPtrSet<SDNode *, 16> SeenChains;
   bool DidPruneOps = false;
+  SmallPtrSet<SDNode *, 16> SeenChains;
+  if (Ops.size() > 1) {
+    // List of nodes to search through and original Ops from which they
+    // originate.
+    SmallVector<std::pair<SDNode *, unsigned>, 8> Worklist;
+    SmallVector<unsigned, 8> OpWorkCount; // Count of work for each Op.
 
-  unsigned NumLeftToConsider = 0;
-  for (const SDValue &Op : Ops) {
-    Worklist.push_back(std::make_pair(Op.getNode(), NumLeftToConsider++));
-    OpWorkCount.push_back(1);
-  }
+    unsigned NumLeftToConsider = 0;
+    for (const SDValue &Op : Ops) {
+      Worklist.push_back(std::make_pair(Op.getNode(), NumLeftToConsider++));
+      OpWorkCount.push_back(1);
+    }
 
-  auto AddToWorklist = [&](unsigned CurIdx, SDNode *Op, unsigned OpNumber) {
-    // If this is an Op, we can remove the op from the list. Remark any
-    // search associated with it as from the current OpNumber.
-    if (SeenOps.contains(Op)) {
-      Changed = true;
-      DidPruneOps = true;
-      unsigned OrigOpNumber = 0;
-      while (OrigOpNumber < Ops.size() && Ops[OrigOpNumber].getNode() != Op)
-        OrigOpNumber++;
-      assert((OrigOpNumber != Ops.size()) &&
-             "expected to find TokenFactor Operand");
-      // Re-mark worklist from OrigOpNumber to OpNumber
-      for (unsigned i = CurIdx + 1; i < Worklist.size(); ++i) {
-        if (Worklist[i].second == OrigOpNumber) {
-          Worklist[i].second = OpNumber;
+    auto AddToWorklist = [&](unsigned CurIdx, SDNode *Op, unsigned OpNumber) {
+      // If this is an Op, we can remove the op from the list. Remark any
+      // search associated with it as from the current OpNumber.
+      if (SeenOps.contains(Op)) {
+        Changed = true;
+        DidPruneOps = true;
+        unsigned OrigOpNumber = 0;
+        while (OrigOpNumber < Ops.size() && Ops[OrigOpNumber].getNode() != Op)
+          OrigOpNumber++;
+        assert((OrigOpNumber != Ops.size()) &&
+               "expected to find TokenFactor Operand");
+        // Re-mark worklist from OrigOpNumber to OpNumber
+        for (unsigned i = CurIdx + 1; i < Worklist.size(); ++i) {
+          if (Worklist[i].second == OrigOpNumber) {
+            Worklist[i].second = OpNumber;
+          }
         }
+        OpWorkCount[OpNumber] += OpWorkCount[OrigOpNumber];
+        OpWorkCount[OrigOpNumber] = 0;
+        NumLeftToConsider--;
       }
-      OpWorkCount[OpNumber] += OpWorkCount[OrigOpNumber];
-      OpWorkCount[OrigOpNumber] = 0;
-      NumLeftToConsider--;
-    }
-    // Add if it's a new chain
-    if (SeenChains.insert(Op).second) {
-      OpWorkCount[OpNumber]++;
-      Worklist.push_back(std::make_pair(Op, OpNumber));
-    }
-  };
+      // Add if it's a new chain
+      if (SeenChains.insert(Op).second) {
+        OpWorkCount[OpNumber]++;
+        Worklist.push_back(std::make_pair(Op, OpNumber));
+      }
+    };
 
-  for (unsigned i = 0; i < Worklist.size() && i < 1024; ++i) {
-    // We need at least be consider at least 2 Ops to prune.
-    if (NumLeftToConsider <= 1)
-      break;
-    auto CurNode = Worklist[i].first;
-    auto CurOpNumber = Worklist[i].second;
-    assert((OpWorkCount[CurOpNumber] > 0) &&
-           "Node should not appear in worklist");
-    switch (CurNode->getOpcode()) {
-    case ISD::EntryToken:
-      // Hitting EntryToken is the only way for the search to terminate without
-      // hitting
-      // another operand's search. Prevent us from marking this operand
-      // considered.
-      NumLeftToConsider++;
-      break;
-    case ISD::TokenFactor:
-      for (const SDValue &Op : CurNode->op_values())
-        AddToWorklist(i, Op.getNode(), CurOpNumber);
-      break;
-    case ISD::LIFETIME_START:
-    case ISD::LIFETIME_END:
-    case ISD::CopyFromReg:
-    case ISD::CopyToReg:
-      AddToWorklist(i, CurNode->getOperand(0).getNode(), CurOpNumber);
-      break;
-    default:
-      if (auto *MemNode = dyn_cast<MemSDNode>(CurNode))
-        AddToWorklist(i, MemNode->getChain().getNode(), CurOpNumber);
-      break;
+    for (unsigned i = 0; i < Worklist.size() && i < 1024; ++i) {
+      // We need at least be consider at least 2 Ops to prune.
+      if (NumLeftToConsider <= 1)
+        break;
+      auto CurNode = Worklist[i].first;
+      auto CurOpNumber = Worklist[i].second;
+      assert((OpWorkCount[CurOpNumber] > 0) &&
+             "Node should not appear in worklist");
+      switch (CurNode->getOpcode()) {
+      case ISD::EntryToken:
+        // Hitting EntryToken is the only way for the search to terminate
+        // without hitting another operand's search. Prevent us from marking
+        // this operand considered.
+        NumLeftToConsider++;
+        break;
+      case ISD::TokenFactor:
+        for (const SDValue &Op : CurNode->op_values())
+          AddToWorklist(i, Op.getNode(), CurOpNumber);
+        break;
+      case ISD::LIFETIME_START:
+      case ISD::LIFETIME_END:
+      case ISD::CopyFromReg:
+      case ISD::CopyToReg:
+        AddToWorklist(i, CurNode->getOperand(0).getNode(), CurOpNumber);
+        break;
+      default:
+        if (auto *MemNode = dyn_cast<MemSDNode>(CurNode))
+          AddToWorklist(i, MemNode->getChain().getNode(), CurOpNumber);
+        break;
+      }
+      OpWorkCount[CurOpNumber]--;
+      if (OpWorkCount[CurOpNumber] == 0)
+        NumLeftToConsider--;
     }
-    OpWorkCount[CurOpNumber]--;
-    if (OpWorkCount[CurOpNumber] == 0)
-      NumLeftToConsider--;
   }
 
   // If we've changed things around then replace token factor.
@@ -32785,50 +32798,49 @@ SDValue DAGCombiner::buildSqrtEstimate(SDValue Op, SDNodeFlags Flags) {
 }
 
 /// Return true if there is any possibility that the two addresses overlap.
-bool DAGCombiner::mayAlias(SDNode *Op0, SDNode *Op1) const {
-
-  struct MemUseCharacteristics {
-    bool IsVolatile;
-    bool IsAtomic;
-    SDValue BasePtr;
-    int64_t Offset;
-    LocationSize NumBytes;
-    MachineMemOperand *MMO;
-  };
-
-  auto getCharacteristics = [this](SDNode *N) -> MemUseCharacteristics {
-    if (const auto *LSN = dyn_cast<LSBaseSDNode>(N)) {
-      int64_t Offset = 0;
-      if (auto *C = dyn_cast<ConstantSDNode>(LSN->getOffset()))
-        Offset = (LSN->getAddressingMode() == ISD::PRE_INC) ? C->getSExtValue()
-                 : (LSN->getAddressingMode() == ISD::PRE_DEC)
-                     ? -1 * C->getSExtValue()
-                     : 0;
-      TypeSize Size = LSN->getMemoryVT().getStoreSize();
-      return {LSN->isVolatile(),           LSN->isAtomic(),
-              LSN->getBasePtr(),           Offset /*base offset*/,
-              LocationSize::precise(Size), LSN->getMemOperand()};
-    }
-    if (const auto *LN = cast<LifetimeSDNode>(N)) {
-      MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
-      return {false /*isVolatile*/,
-              /*isAtomic*/ false,
-              LN->getOperand(1),
-              0,
-              LocationSize::precise(MFI.getObjectSize(LN->getFrameIndex())),
-              (MachineMemOperand *)nullptr};
-    }
-    // Default.
-    return {false /*isvolatile*/,
+DAGCombiner::MemUseCharacteristics
+DAGCombiner::getMemUseCharacteristics(SDNode *N) const {
+  if (const auto *LSN = dyn_cast<LSBaseSDNode>(N)) {
+    int64_t Offset = 0;
+    if (auto *C = dyn_cast<ConstantSDNode>(LSN->getOffset()))
+      Offset = (LSN->getAddressingMode() == ISD::PRE_INC) ? C->getSExtValue()
+               : (LSN->getAddressingMode() == ISD::PRE_DEC)
+                   ? -1 * C->getSExtValue()
+                   : 0;
+    TypeSize Size = LSN->getMemoryVT().getStoreSize();
+    return {LSN->isVolatile(),           LSN->isAtomic(),
+            LSN->getBasePtr(),           Offset /*base offset*/,
+            LocationSize::precise(Size), LSN->getMemOperand()};
+  }
+  if (const auto *LN = cast<LifetimeSDNode>(N)) {
+    MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+    return {false /*isVolatile*/,
             /*isAtomic*/ false,
-            SDValue(),
-            (int64_t)0 /*offset*/,
-            LocationSize::beforeOrAfterPointer() /*size*/,
+            LN->getOperand(1),
+            0,
+            LocationSize::precise(MFI.getObjectSize(LN->getFrameIndex())),
             (MachineMemOperand *)nullptr};
-  };
+  }
+  // Default.
+  return {false /*isvolatile*/,
+          /*isAtomic*/ false,
+          SDValue(),
+          (int64_t)0 /*offset*/,
+          LocationSize::beforeOrAfterPointer() /*size*/,
+          (MachineMemOperand *)nullptr};
+}
 
-  MemUseCharacteristics MUC0 = getCharacteristics(Op0),
-                        MUC1 = getCharacteristics(Op1);
+bool DAGCombiner::mayAlias(SDNode *Op0, SDNode *Op1) const {
+  MemUseCharacteristics MUC0 = getMemUseCharacteristics(Op0);
+  BaseIndexOffset BIO0;
+  bool HasBIO0 = false;
+  return mayAlias(Op0, MUC0, BIO0, HasBIO0, Op1);
+}
+
+bool DAGCombiner::mayAlias(SDNode *Op0, const MemUseCharacteristics &MUC0,
+                           BaseIndexOffset &BIO0, bool &HasBIO0,
+                           SDNode *Op1) const {
+  MemUseCharacteristics MUC1 = getMemUseCharacteristics(Op1);
 
   // If they are to the same address, then they must be aliases.
   if (MUC0.BasePtr.getNode() && MUC0.BasePtr == MUC1.BasePtr &&
@@ -32859,8 +32871,12 @@ bool DAGCombiner::mayAlias(SDNode *Op0, SDNode *Op1) const {
     return true;
   // Try to prove that there is aliasing, or that there is no aliasing. Either
   // way, we can return now. If nothing can be proved, proceed with more tests.
+  if (!HasBIO0) {
+    BIO0 = BaseIndexOffset::match(Op0, DAG);
+    HasBIO0 = true;
+  }
   bool IsAlias;
-  if (BaseIndexOffset::computeAliasing(Op0, MUC0.NumBytes, Op1, MUC1.NumBytes,
+  if (BaseIndexOffset::computeAliasing(BIO0, MUC0.NumBytes, Op1, MUC1.NumBytes,
                                        DAG, IsAlias))
     return IsAlias;
 
@@ -32868,13 +32884,6 @@ bool DAGCombiner::mayAlias(SDNode *Op0, SDNode *Op1) const {
   // either are not known.
   if (!MUC0.MMO || !MUC1.MMO)
     return true;
-
-  // If one operation reads from invariant memory, and the other may store, they
-  // cannot alias. These should really be checking the equivalent of mayWrite,
-  // but it only matters for memory nodes other than load /store.
-  if ((MUC0.MMO->isInvariant() && MUC1.MMO->isStore()) ||
-      (MUC1.MMO->isInvariant() && MUC0.MMO->isStore()))
-    return false;
 
   // If we know required SrcValue1 and SrcValue2 have relatively large
   // alignment compared to the size and offset of the access, we may be able
@@ -32959,6 +32968,17 @@ void DAGCombiner::GatherAllAliases(SDNode *N, SDValue OriginalChain,
   Chains.push_back(OriginalChain);
   unsigned Depth = 0;
 
+  // Lazily compute N's memory characteristics and BaseIndexOffset once per
+  // GatherAllAliases walk instead of re-matching N on every chain step.
+  std::optional<MemUseCharacteristics> NodeMUC;
+  bool HasNodeBIO = false;
+  BaseIndexOffset NodeBIO;
+  auto MayAliasN = [&](SDNode *Other) -> bool {
+    if (!NodeMUC)
+      NodeMUC = getMemUseCharacteristics(N);
+    return mayAlias(N, *NodeMUC, NodeBIO, HasNodeBIO, Other);
+  };
+
   // Attempt to improve chain by a single step
   auto ImproveChain = [&](SDValue &C) -> bool {
     switch (C.getOpcode()) {
@@ -32972,7 +32992,7 @@ void DAGCombiner::GatherAllAliases(SDNode *N, SDValue OriginalChain,
       // TODO: Relax aliasing for unordered atomics (see D66309)
       bool IsOpLoad = isa<LoadSDNode>(C.getNode()) &&
                       cast<LSBaseSDNode>(C.getNode())->isSimple();
-      if ((IsLoad && IsOpLoad) || !mayAlias(N, C.getNode())) {
+      if ((IsLoad && IsOpLoad) || !MayAliasN(C.getNode())) {
         // Look further up the chain.
         C = C.getOperand(0);
         return true;
@@ -32990,7 +33010,7 @@ void DAGCombiner::GatherAllAliases(SDNode *N, SDValue OriginalChain,
     case ISD::LIFETIME_END: {
       // We can forward past any lifetime start/end that can be proven not to
       // alias the memory access.
-      if (!mayAlias(N, C.getNode())) {
+      if (!MayAliasN(C.getNode())) {
         // Look further up the chain.
         C = C.getOperand(0);
         return true;
