@@ -352,6 +352,8 @@ defm : BoolField<"rotation-prepare-for-lto", "false",
 defm : BoolField<"enable-loop-simplifycfg-term-folding", "true", "">;
 
 // LoopSink.cpp
+defm : BoolField<"enable-cold-call-loop-split", "true",
+  "Split innermost loops around cold clobbering calls to hoist invariant loads and narrow invariant trap exits">;
 defm : ValueField<"max-uses-for-sinking", "unsigned", "30",
   "Do not sink instructions that have too many uses">;
 defm : ValueField<"sink-freq-percent-threshold", "unsigned", "90",

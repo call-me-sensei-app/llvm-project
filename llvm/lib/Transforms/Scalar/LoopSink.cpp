@@ -36,23 +36,42 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
+#include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/LoopIterator.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/DebugProgramInstruction.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ProfDataUtils.h"
 #include "llvm/Support/BranchProbability.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Scalar/DeadStoreElimination.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 using namespace llvm;
+using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "loopsink"
 
 STATISTIC(NumLoopSunk, "Number of instructions sunk into loop");
 STATISTIC(NumLoopSunkCloned, "Number of cloned instructions sunk into loop");
+STATISTIC(NumColdCallLoopsSplit,
+          "Number of loops split to isolate cold clobbering calls");
+STATISTIC(NumTrapExitsNarrowed,
+          "Number of invariant header trap exits narrowed to loop latch");
+
+/// Minimum hot-to-cold !prof branch weight ratio required to treat a
+/// single-predecessor block with a may-write call as a cold slow path.
+static constexpr uint64_t ColdCallHotToColdRatio = 64;
 
 /// Return adjusted total frequency of \p BBs.
 ///
@@ -352,8 +371,906 @@ static bool sinkLoopInvariantInstructions(Loop &L,
   return Changed;
 }
 
+/// If \p BI has >= ColdCallHotToColdRatio:1 !prof branch weights and its cold
+/// successor is a single-predecessor block containing a non-debug,
+/// non-lifetime may-write call, return that cold successor; otherwise nullptr.
+static BasicBlock *getColdClobberingTarget(const CondBrInst &BI) {
+  if (BI.getSuccessor(0) == BI.getSuccessor(1))
+    return nullptr;
+  uint64_t W0 = 0, W1 = 0;
+  if (!extractBranchWeights(BI, W0, W1))
+    return nullptr;
+  BasicBlock *ColdSucc = nullptr;
+  if (W0 >= ColdCallHotToColdRatio * std::max<uint64_t>(W1, 1))
+    ColdSucc = BI.getSuccessor(1);
+  else if (W1 >= ColdCallHotToColdRatio * std::max<uint64_t>(W0, 1))
+    ColdSucc = BI.getSuccessor(0);
+  else
+    return nullptr;
+  if (ColdSucc->getSinglePredecessor() != BI.getParent())
+    return nullptr;
+  for (Instruction &I : *ColdSucc) {
+    auto *CI = dyn_cast<CallInst>(&I);
+    if (CI && CI->mayWriteToMemory() && !isa<DbgInfoIntrinsic>(CI) &&
+        !CI->isLifetimeStartOrEnd())
+      return ColdSucc;
+  }
+  return nullptr;
+}
+
+/// Fast O(N) pre-check before requesting LoopInfo/AA/DT: returns true iff \p F
+/// has a conditional branch with >= 64:1 !prof branch weights whose cold
+/// single-predecessor target contains a may-write call (e.g. vector growth
+/// slow paths).
+static bool hasColdCallLoopSplitCandidate(Function &F) {
+  if (!getScalarOptions(F).enable_cold_call_loop_split || F.hasOptSize())
+    return false;
+  for (BasicBlock &BB : F) {
+    if (auto *BI = dyn_cast<CondBrInst>(BB.getTerminator()))
+      if (getColdClobberingTarget(*BI))
+        return true;
+  }
+  return false;
+}
+
+/// Create a fresh distinct llvm.loop MDNode preserving llvm.loop.mustprogress
+/// (if present) so the outer restart loop never shares an MDNode ID with the
+/// inner fast loop.
+static MDNode *cloneLoopMetadataForOuterLoop(MDNode *OrigLoopID,
+                                             LLVMContext &Ctx) {
+  if (!OrigLoopID)
+    return nullptr;
+  bool HasMustProgress = false;
+  for (unsigned I = 1, E = OrigLoopID->getNumOperands(); I < E; ++I) {
+    auto *MD = dyn_cast<MDNode>(OrigLoopID->getOperand(I));
+    if (MD && MD->getNumOperands() >= 1) {
+      if (auto *S = dyn_cast<MDString>(MD->getOperand(0)))
+        if (S->getString() == "llvm.loop.mustprogress")
+          HasMustProgress = true;
+    }
+  }
+  if (!HasMustProgress)
+    return nullptr;
+  TempMDTuple Temp = MDNode::getTemporary(Ctx, {});
+  MDNode *MustProgressMD =
+      MDNode::get(Ctx, MDString::get(Ctx, "llvm.loop.mustprogress"));
+  Metadata *Args[] = {Temp.get(), MustProgressMD};
+  MDNode *NewID = MDNode::getDistinct(Ctx, Args);
+  NewID->replaceOperandWith(0, NewID);
+  return NewID;
+}
+
+/// Hoist loop-invariant loads and pure instructions out of \p InnerL into its
+/// preheader \p OuterHeader when no instruction inside \p InnerL may clobber.
+static bool hoistInvariantInstsFromInnerLoop(Loop &InnerL,
+                                             BasicBlock *OuterHeader,
+                                             LoopInfo &LI, DominatorTree &DT,
+                                             AAResults &AA) {
+  BasicBlock *Header = InnerL.getHeader();
+  BasicBlock *Latch = InnerL.getLoopLatch();
+  if (!Header || !Latch || OuterHeader != InnerL.getLoopPreheader())
+    return false;
+
+  SmallVector<Instruction *, 16> MemWriters;
+  bool HasLoopLocalAliasScopes = false;
+  for (BasicBlock *BB : InnerL.blocks())
+    for (Instruction &I : *BB) {
+      if (isa<NoAliasScopeDeclInst>(&I))
+        HasLoopLocalAliasScopes = true;
+      if (I.mayWriteToMemory())
+        MemWriters.push_back(&I);
+    }
+
+  // Determine which instructions in Header are guaranteed to execute on every
+  // entry to Header (before the first instruction that may exit/throw/trap).
+  SmallPtrSet<Instruction *, 16> GuaranteedInHeader;
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || I.isTerminator())
+      continue;
+    GuaranteedInHeader.insert(&I);
+    if (!isGuaranteedToTransferExecutionToSuccessor(&I))
+      break;
+  }
+
+  LoopBlocksRPO RPO(&InnerL);
+  RPO.perform(&LI);
+
+  bool AnyHoisted = false;
+  Instruction *InsertPt = OuterHeader->getTerminator();
+  for (unsigned Iter = 0; Iter < 8; ++Iter) {
+    // Keep BatchAA scoped to the read-only query phase of each round (no IR
+    // mutations while BatchAA is live), then move collected instructions.
+    SmallVector<std::pair<Instruction *, bool>, 8> ToHoist;
+    {
+      BatchAAResults BatchAA(AA);
+      for (BasicBlock *BB : RPO) {
+        for (Instruction &I : *BB) {
+          if (isa<PHINode>(&I) || I.isTerminator() || isa<AllocaInst>(&I) ||
+              isa<DbgInfoIntrinsic>(&I))
+            continue;
+          if (!InnerL.hasLoopInvariantOperands(&I))
+            continue;
+
+          bool Guaranteed = GuaranteedInHeader.contains(&I);
+          if (auto *LoadI = dyn_cast<LoadInst>(&I)) {
+            if (!LoadI->isSimple())
+              continue;
+            if (!Guaranteed &&
+                !isSafeToSpeculativelyExecute(LoadI, InsertPt, nullptr, &DT))
+              continue;
+            MemoryLocation Loc = MemoryLocation::get(LoadI);
+            if (HasLoopLocalAliasScopes) {
+              // Do not rely on loop-local noalias scopes across iterations.
+              Loc.AATags.Scope = nullptr;
+              Loc.AATags.NoAlias = nullptr;
+            }
+            bool Clobbered = any_of(MemWriters, [&](Instruction *W) {
+              return isModSet(BatchAA.getModRefInfo(W, Loc));
+            });
+            if (Clobbered)
+              continue;
+            ToHoist.push_back({LoadI, Guaranteed});
+            continue;
+          }
+
+          if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects())
+            continue;
+          if (!isSafeToSpeculativelyExecute(&I, InsertPt, nullptr, &DT))
+            continue;
+          ToHoist.push_back({&I, Guaranteed});
+        }
+      }
+    }
+    if (ToHoist.empty())
+      break;
+    for (auto [I, Guaranteed] : ToHoist) {
+      if (auto *LoadI = dyn_cast<LoadInst>(I)) {
+        if (!Guaranteed)
+          LoadI->dropUBImplyingAttrsAndMetadata();
+        if (HasLoopLocalAliasScopes) {
+          LoadI->setMetadata(LLVMContext::MD_alias_scope, nullptr);
+          LoadI->setMetadata(LLVMContext::MD_noalias, nullptr);
+        }
+      } else if (!Guaranteed) {
+        I->dropUBImplyingAttrsAndMetadata();
+        I->dropPoisonGeneratingAnnotations();
+      }
+      I->moveBefore(InsertPt->getIterator());
+      I->updateLocationAfterHoist();
+    }
+    AnyHoisted = true;
+  }
+  return AnyHoisted;
+}
+
+/// If \p InnerL has a header bounds check `if (i >= inv_sz) trap()` (with no
+/// side effects before the check) and latch exit `if (i + 1 == inv_bound)`,
+/// move the initial check `i_start < inv_sz` to the preheader, tighten the
+/// latch backedge condition to `i_next <u limit` where
+/// `limit = select(i_start < inv_bound, umin(inv_bound, inv_sz), inv_sz)`,
+/// and check `limit == inv_bound` on latch exit to branch to either the normal
+/// exit or the trap block.
+static bool narrowInvariantTrapExit(Loop &InnerL, DominatorTree &DT) {
+  BasicBlock *PreH = InnerL.getLoopPreheader();
+  BasicBlock *Header = InnerL.getHeader();
+  BasicBlock *Latch = InnerL.getLoopLatch();
+  if (!PreH || !Header || !Latch || Header == Latch ||
+      !InnerL.isLCSSAForm(DT) || !isa<UncondBrInst>(PreH->getTerminator()))
+    return false;
+
+  auto *HdrBI = dyn_cast<CondBrInst>(Header->getTerminator());
+  if (!HdrBI)
+    return false;
+
+  BasicBlock *Body = nullptr;
+  BasicBlock *TrapBB = nullptr;
+  bool TrapOnTrue = false;
+  if (InnerL.contains(HdrBI->getSuccessor(0)) &&
+      !InnerL.contains(HdrBI->getSuccessor(1))) {
+    Body = HdrBI->getSuccessor(0);
+    TrapBB = HdrBI->getSuccessor(1);
+    TrapOnTrue = false;
+  } else if (InnerL.contains(HdrBI->getSuccessor(1)) &&
+             !InnerL.contains(HdrBI->getSuccessor(0))) {
+    Body = HdrBI->getSuccessor(1);
+    TrapBB = HdrBI->getSuccessor(0);
+    TrapOnTrue = true;
+  } else {
+    return false;
+  }
+
+  // TrapBB must have single predecessor Header, no PHIs, and contain only
+  // llvm.trap() + unreachable.
+  if (TrapBB->getSinglePredecessor() != Header || !TrapBB->phis().empty())
+    return false;
+  bool SawTrap = false;
+  for (Instruction &I : *TrapBB) {
+    if (isa<DbgInfoIntrinsic>(&I) || isa<PseudoProbeInst>(&I))
+      continue;
+    if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::trap && !SawTrap) {
+        SawTrap = true;
+        continue;
+      }
+    }
+    if (isa<UnreachableInst>(&I) && SawTrap)
+      continue;
+    return false;
+  }
+  if (!SawTrap)
+    return false;
+
+  // Every instruction in Header before the branch must be pure and guaranteed
+  // to transfer execution so skipping Header on i_start >= inv_sz is exact.
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || I.isTerminator() || isa<DbgInfoIntrinsic>(&I))
+      continue;
+    if (I.mayReadOrWriteMemory() || I.mayHaveSideEffects() ||
+        !isGuaranteedToTransferExecutionToSuccessor(&I))
+      return false;
+  }
+
+  // Match Header condition: Body is taken iff `IV <u InvSz`.
+  auto *HdrCmp = dyn_cast<ICmpInst>(HdrBI->getCondition());
+  if (!HdrCmp)
+    return false;
+  ICmpInst::Predicate BodyPred =
+      TrapOnTrue ? HdrCmp->getInversePredicate() : HdrCmp->getPredicate();
+  Value *IVVal = nullptr;
+  Value *InvSz = nullptr;
+  if (BodyPred == ICmpInst::ICMP_ULT) {
+    IVVal = HdrCmp->getOperand(0);
+    InvSz = HdrCmp->getOperand(1);
+  } else if (BodyPred == ICmpInst::ICMP_UGT) {
+    InvSz = HdrCmp->getOperand(0);
+    IVVal = HdrCmp->getOperand(1);
+  } else {
+    return false;
+  }
+
+  auto *IV = dyn_cast<PHINode>(IVVal);
+  if (!IV || IV->getParent() != Header || IV->getNumIncomingValues() != 2 ||
+      !IV->getType()->isIntegerTy() || !InnerL.isLoopInvariant(InvSz))
+    return false;
+  Value *IVStart = IV->getIncomingValueForBlock(PreH);
+  Value *IVNext = IV->getIncomingValueForBlock(Latch);
+  if (!match(IVNext, m_Add(m_Specific(IV), m_SpecificInt(1))))
+    return false;
+
+  // Match Latch terminator: NormalExit taken iff `IVNext == InvBound`.
+  auto *LatchBI = dyn_cast<CondBrInst>(Latch->getTerminator());
+  if (!LatchBI)
+    return false;
+  BasicBlock *NormalExit = nullptr;
+  bool ExitOnTrue = false;
+  if (LatchBI->getSuccessor(1) == Header &&
+      !InnerL.contains(LatchBI->getSuccessor(0))) {
+    NormalExit = LatchBI->getSuccessor(0);
+    ExitOnTrue = true;
+  } else if (LatchBI->getSuccessor(0) == Header &&
+             !InnerL.contains(LatchBI->getSuccessor(1))) {
+    NormalExit = LatchBI->getSuccessor(1);
+    ExitOnTrue = false;
+  } else {
+    return false;
+  }
+
+  auto *LatchCmp = dyn_cast<ICmpInst>(LatchBI->getCondition());
+  if (!LatchCmp)
+    return false;
+  ICmpInst::Predicate ExitPred =
+      ExitOnTrue ? LatchCmp->getPredicate() : LatchCmp->getInversePredicate();
+  if (ExitPred != ICmpInst::ICMP_EQ)
+    return false;
+  Value *InvBound = nullptr;
+  if (LatchCmp->getOperand(0) == IVNext)
+    InvBound = LatchCmp->getOperand(1);
+  else if (LatchCmp->getOperand(1) == IVNext)
+    InvBound = LatchCmp->getOperand(0);
+  else
+    return false;
+  if (!InnerL.isLoopInvariant(InvBound))
+    return false;
+
+  // Rewrite!
+  Function &F = *Header->getParent();
+  LLVMContext &Ctx = F.getContext();
+
+  // Compute undef-safety checks and capture branch weights before mutating the
+  // CFG (while DT is completely up to date).
+  Instruction *OldPreTerm = PreH->getTerminator();
+  bool NeedFreezeStart =
+      !isGuaranteedNotToBeUndef(IVStart, nullptr, OldPreTerm, &DT);
+  bool NeedFreezeSz =
+      !isGuaranteedNotToBeUndef(InvSz, nullptr, OldPreTerm, &DT);
+  bool NeedFreezeBound =
+      !isGuaranteedNotToBeUndef(InvBound, nullptr, OldPreTerm, &DT);
+
+  uint64_t HdrW0 = 0, HdrW1 = 0;
+  bool HasHdrProf = extractBranchWeights(*HdrBI, HdrW0, HdrW1);
+  uint64_t LatchW0 = 0, LatchW1 = 0;
+  bool HasLatchProf = extractBranchWeights(*LatchBI, LatchW0, LatchW1);
+  bool EmitTrapProf = HasHdrProf || HasLatchProf || F.hasProfileData();
+
+  // Kill any debug variable records/intrinsics in TrapBB that reference values
+  // defined inside InnerL, since TrapBB will become reachable from PreH where
+  // inner-loop definitions do not dominate TrapBB.
+  auto RefersToInnerLoop = [&](Value *V) {
+    auto *Inst = dyn_cast_or_null<Instruction>(V);
+    return Inst && InnerL.contains(Inst->getParent());
+  };
+  for (Instruction &I : llvm::make_early_inc_range(*TrapBB)) {
+    for (DbgRecord &DR : I.getDbgRecordRange()) {
+      if (auto *DVR = dyn_cast<DbgVariableRecord>(&DR)) {
+        if (any_of(DVR->location_ops(), RefersToInnerLoop))
+          DVR->setKillLocation();
+        if (DVR->isDbgAssign() && RefersToInnerLoop(DVR->getAddress()))
+          DVR->setKillAddress();
+      }
+    }
+    if (auto *DVI = dyn_cast<DbgVariableIntrinsic>(&I)) {
+      bool KillsLoc =
+          any_of(DVI->getWrappedLocation().location_ops(), RefersToInnerLoop);
+      if (auto *DAI = dyn_cast<DbgAssignIntrinsic>(DVI)) {
+        auto AddrOps = RawLocationWrapper(DAI->getRawAddress()).location_ops();
+        KillsLoc |= any_of(AddrOps, RefersToInnerLoop);
+      }
+      if (KillsLoc)
+        DVI->eraseFromParent();
+    }
+  }
+
+  DebugLoc HdrDL = HdrBI->getDebugLoc();
+  DebugLoc LatchDL = LatchBI->getDebugLoc();
+
+  // 1. Preheader check: if (IVStart <u InvSz) goto InnerPre else goto TrapBB.
+  // Freeze values that may be undef so multiple comparisons observe one
+  // consistent concrete value (preserving exact semantics under undef).
+  BasicBlock *InnerPre =
+      BasicBlock::Create(Ctx, PreH->getName() + ".trapok", &F, Header);
+  Value *FrozenStart = IVStart;
+  Value *FrozenSz = InvSz;
+  {
+    IRBuilder<> PreB(OldPreTerm);
+    PreB.SetCurrentDebugLocation(HdrDL);
+    if (NeedFreezeStart)
+      FrozenStart = PreB.CreateFreeze(FrozenStart, "trap.start.fr");
+    if (NeedFreezeSz)
+      FrozenSz = PreB.CreateFreeze(FrozenSz, "trap.sz.fr");
+    Value *StartOk = PreB.CreateICmpULT(FrozenStart, FrozenSz, "trap.start.ok");
+    CondBrInst *PreBI = PreB.CreateCondBr(StartOk, InnerPre, TrapBB);
+    if (HasHdrProf) {
+      uint64_t OkW = TrapOnTrue ? HdrW1 : HdrW0;
+      uint64_t TrapW = TrapOnTrue ? HdrW0 : HdrW1;
+      setFittedBranchWeights(*PreBI, {OkW, TrapW}, /*IsExpected=*/false);
+    } else if (EmitTrapProf) {
+      setBranchWeights(*PreBI, {1000, 1}, /*IsExpected=*/false);
+    }
+    OldPreTerm->eraseFromParent();
+  }
+  IRBuilder<> InnerPreB(InnerPre);
+  InnerPreB.SetCurrentDebugLocation(HdrDL);
+  Value *FrozenBound = InvBound;
+  if (NeedFreezeBound)
+    FrozenBound = InnerPreB.CreateFreeze(FrozenBound, "trap.bound.fr");
+  Value *StartLtBound =
+      InnerPreB.CreateICmpULT(FrozenStart, FrozenBound, "start.lt.bound");
+  Value *MinBoundSz = InnerPreB.CreateBinaryIntrinsic(
+      Intrinsic::umin, FrozenBound, FrozenSz, nullptr, "trap.bound.min");
+  Value *Limit =
+      InnerPreB.CreateSelect(StartLtBound, MinBoundSz, FrozenSz, "trap.limit");
+  InnerPreB.CreateBr(Header);
+
+  for (PHINode &PN : Header->phis()) {
+    if (&PN == IV && FrozenStart != IVStart)
+      PN.setIncomingValueForBlock(PreH, FrozenStart);
+    PN.replaceIncomingBlockWith(PreH, InnerPre);
+  }
+
+  // 2. Delete header trap branch: Header -> Body unconditionally.
+  {
+    IRBuilder<> HdrB(HdrBI);
+    HdrB.SetCurrentDebugLocation(HdrDL);
+    HdrB.CreateBr(Body);
+    HdrBI->eraseFromParent();
+    if (HdrCmp->use_empty())
+      HdrCmp->eraseFromParent();
+  }
+
+  // 3. Tighten latch exit to Limit using `IVNext <u Limit` (exact since
+  //    FrozenStart <u Limit guarantees IV + 1 <= Limit without wrap, and avoids
+  //    LSR's ICmpZero rewrite shifting the non-zero-start IV by +1).
+  BasicBlock *CheckExit =
+      BasicBlock::Create(Ctx, Latch->getName() + ".trapcheck", &F, NormalExit);
+  {
+    MDNode *LoopMD = LatchBI->getMetadata(LLVMContext::MD_loop);
+    IRBuilder<> LatchB(LatchBI);
+    LatchB.SetCurrentDebugLocation(LatchDL);
+    Value *ContLoop = LatchB.CreateICmpULT(IVNext, Limit, "cont.limit");
+    CondBrInst *NewLatchBI = LatchB.CreateCondBr(ContLoop, Header, CheckExit);
+    if (LoopMD)
+      NewLatchBI->setMetadata(LLVMContext::MD_loop, LoopMD);
+    if (HasLatchProf) {
+      uint64_t ContW = ExitOnTrue ? LatchW1 : LatchW0;
+      uint64_t ExitW = ExitOnTrue ? LatchW0 : LatchW1;
+      setFittedBranchWeights(*NewLatchBI, {ContW, ExitW}, /*IsExpected=*/false);
+    }
+    LatchBI->eraseFromParent();
+    if (LatchCmp->use_empty())
+      LatchCmp->eraseFromParent();
+  }
+  {
+    // CheckExit is only entered when IVNext == Limit, so IVNext == FrozenBound
+    // is equivalent to Limit == FrozenBound (keeping IVNext single-use inside
+    // Latch so LSR does not shift the IV by +1).
+    IRBuilder<> ExB(CheckExit);
+    ExB.SetCurrentDebugLocation(LatchDL);
+    Value *HitNormal = ExB.CreateICmpEQ(Limit, FrozenBound, "hit.normal.exit");
+    CondBrInst *CheckBI = ExB.CreateCondBr(HitNormal, NormalExit, TrapBB);
+    if (EmitTrapProf)
+      setBranchWeights(*CheckBI, {1000, 1}, /*IsExpected=*/false);
+  }
+  for (PHINode &ExitPN : NormalExit->phis())
+    ExitPN.replaceIncomingBlockWith(Latch, CheckExit);
+
+  ++NumTrapExitsNarrowed;
+  return true;
+}
+
+/// Isolate cold clobbering calls (e.g. vector push_back/emplace_back growth
+/// slow paths guarded by >= 64:1 !prof branch weights) out of an innermost
+/// loop by turning it into an outer restart loop wrapping a clobber-free inner
+/// fast loop, then hoisting newly invariant loads and narrowing invariant
+/// header trap exits.
+static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
+                                       DominatorTree &DT, AAResults &AA,
+                                       LoopAnalysisManager *LAM) {
+  SmallVector<Loop *, 4> CandidateLoops;
+  SmallPtrSet<BasicBlock *, 8> ProcessedHeaders;
+  auto EnqueueCandidates = [&]() {
+    CandidateLoops.clear();
+    for (Loop *L : llvm::reverse(LI.getLoopsInPreorder()))
+      if (L->isInnermost() && !ProcessedHeaders.contains(L->getHeader()))
+        CandidateLoops.push_back(L);
+  };
+  EnqueueCandidates();
+
+  bool ChangedAny = false;
+  while (!CandidateLoops.empty()) {
+    Loop *L = CandidateLoops.pop_back_val();
+    BasicBlock *Header = L->getHeader();
+    if (!ProcessedHeaders.insert(Header).second)
+      continue;
+    BasicBlock *Preheader = L->getLoopPreheader();
+    BasicBlock *Latch = L->getLoopLatch();
+    if (!Preheader || !Latch || Header == Latch || !L->isLoopSimplifyForm() ||
+        !L->isLCSSAForm(DT) || L->getNumBlocks() > 64 ||
+        !isa<UncondBrInst>(Preheader->getTerminator()) ||
+        llvm::count(successors(Latch), Header) != 1)
+      continue;
+
+    // Reject loops with EH / indirectbr / allocas / blockaddress to keep CFG
+    // rewriting simple and sound.
+    bool UnsafeLoop = false;
+    SmallPtrSet<BasicBlock *, 4> ColdEntries;
+    for (BasicBlock *BB : L->blocks()) {
+      Instruction *Term = BB->getTerminator();
+      if (BB->hasAddressTaken() ||
+          isa<InvokeInst, IndirectBrInst, CallBrInst, CatchSwitchInst>(Term)) {
+        UnsafeLoop = true;
+        break;
+      }
+      for (Instruction &I : *BB) {
+        if (isa<AllocaInst, FuncletPadInst>(&I) || I.getType()->isTokenTy()) {
+          UnsafeLoop = true;
+          break;
+        }
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->isConvergent()) {
+            UnsafeLoop = true;
+            break;
+          }
+        }
+      }
+      if (UnsafeLoop)
+        break;
+
+      if (BB == Header || BB == Latch)
+        continue;
+      BasicBlock *Pred = BB->getSinglePredecessor();
+      if (!Pred || !L->contains(Pred))
+        continue;
+      auto *BI = dyn_cast<CondBrInst>(Pred->getTerminator());
+      if (BI && getColdClobberingTarget(*BI) == BB)
+        ColdEntries.insert(BB);
+    }
+    if (UnsafeLoop || ColdEntries.empty() || ColdEntries.size() > 4)
+      continue;
+
+    // Partition L into HotBlocks (reachable from Header without entering
+    // ColdEntries) and ColdOnlyBlocks (L \ HotBlocks) in deterministic order.
+    SmallSetVector<BasicBlock *, 32> HotBlocks;
+    {
+      SmallVector<BasicBlock *, 16> WL;
+      WL.push_back(Header);
+      HotBlocks.insert(Header);
+      while (!WL.empty()) {
+        BasicBlock *Cur = WL.pop_back_val();
+        for (BasicBlock *Succ : successors(Cur)) {
+          if (L->contains(Succ) && !ColdEntries.contains(Succ) &&
+              HotBlocks.insert(Succ))
+            WL.push_back(Succ);
+        }
+      }
+    }
+    if (!HotBlocks.contains(Latch))
+      continue;
+
+    SmallSetVector<BasicBlock *, 16> ColdOnlyBlocks;
+    for (BasicBlock *BB : L->blocks())
+      if (!HotBlocks.contains(BB))
+        ColdOnlyBlocks.insert(BB);
+    if (ColdOnlyBlocks.empty())
+      continue;
+
+    // Collect SharedTailBlocks: HotBlocks reachable from ColdOnlyBlocks
+    // without revisiting Header.
+    SmallSetVector<BasicBlock *, 8> SharedTailBlocks;
+    {
+      SmallVector<BasicBlock *, 8> WL;
+      for (BasicBlock *C : ColdOnlyBlocks) {
+        for (BasicBlock *Succ : successors(C)) {
+          if (Succ == Header) {
+            UnsafeLoop = true;
+            break;
+          }
+          if (HotBlocks.contains(Succ) && SharedTailBlocks.insert(Succ))
+            WL.push_back(Succ);
+        }
+        if (UnsafeLoop)
+          break;
+      }
+      while (!WL.empty() && !UnsafeLoop) {
+        BasicBlock *Cur = WL.pop_back_val();
+        for (BasicBlock *Succ : successors(Cur)) {
+          if (Succ == Header) {
+            if (Cur != Latch)
+              UnsafeLoop = true;
+            continue;
+          }
+          if (ColdOnlyBlocks.contains(Succ)) {
+            UnsafeLoop = true;
+            break;
+          }
+          if (HotBlocks.contains(Succ) && SharedTailBlocks.insert(Succ))
+            WL.push_back(Succ);
+        }
+      }
+    }
+    if (UnsafeLoop || !SharedTailBlocks.contains(Latch))
+      continue;
+
+    // Verify SharedTailBlocks forms a DAG (no irreducible internal cycles).
+    {
+      DenseMap<BasicBlock *, uint8_t> Color; // 0=unvisited, 1=visiting, 2=done
+      for (BasicBlock *Start : SharedTailBlocks) {
+        if (Color.lookup(Start) != 0)
+          continue;
+        SmallVector<std::pair<BasicBlock *, unsigned>, 8> Stack;
+        Stack.push_back({Start, 0});
+        Color[Start] = 1;
+        while (!Stack.empty() && !UnsafeLoop) {
+          auto &[Cur, SuccIdx] = Stack.back();
+          Instruction *Term = Cur->getTerminator();
+          if (SuccIdx >= Term->getNumSuccessors()) {
+            Color[Cur] = 2;
+            Stack.pop_back();
+            continue;
+          }
+          BasicBlock *Succ = Term->getSuccessor(SuccIdx++);
+          if (!SharedTailBlocks.contains(Succ))
+            continue;
+          uint8_t C = Color.lookup(Succ);
+          if (C == 1) {
+            UnsafeLoop = true;
+            break;
+          }
+          if (C == 0) {
+            Color[Succ] = 1;
+            Stack.push_back({Succ, 0});
+          }
+        }
+        if (UnsafeLoop)
+          break;
+      }
+    }
+    if (UnsafeLoop)
+      continue;
+
+    // Verify SharedTailBlocks is tiny and safe to duplicate.
+    unsigned TailInstCount = 0;
+    for (BasicBlock *T : SharedTailBlocks) {
+      for (Instruction &I : *T) {
+        if (isa<DbgInfoIntrinsic>(&I))
+          continue;
+        if (isa<AllocaInst>(&I)) {
+          UnsafeLoop = true;
+          break;
+        }
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->cannotDuplicate() || CB->isConvergent()) {
+            UnsafeLoop = true;
+            break;
+          }
+        }
+        if (!isa<PHINode>(&I))
+          ++TailInstCount;
+      }
+      if (UnsafeLoop)
+        break;
+    }
+    if (UnsafeLoop || TailInstCount > 32)
+      continue;
+
+    // Verify every user of any value defined in ColdOnlyBlocks is inside
+    // ColdOnlyBlocks, outside L, or a PHINode in SharedTailBlocks.
+    for (BasicBlock *C : ColdOnlyBlocks) {
+      for (Instruction &I : *C) {
+        for (User *U : I.users()) {
+          auto *UI = dyn_cast<Instruction>(U);
+          if (!UI)
+            continue;
+          BasicBlock *UBB = UI->getParent();
+          if (!L->contains(UBB) || ColdOnlyBlocks.contains(UBB))
+            continue;
+          if (!SharedTailBlocks.contains(UBB) || !isa<PHINode>(UI)) {
+            UnsafeLoop = true;
+            break;
+          }
+        }
+        if (UnsafeLoop)
+          break;
+      }
+      if (UnsafeLoop)
+        break;
+    }
+    if (UnsafeLoop)
+      continue;
+
+    // Profitability check: require at least one loop-invariant simple load in
+    // HotBlocks that is clobbered by ColdOnlyBlocks and NOT by HotBlocks.
+    // Scope BatchAA strictly to this read-only profitability scan before any
+    // CFG mutations.
+    bool HasProfitableLoad = false;
+    {
+      BatchAAResults BatchAA(AA);
+      SmallVector<Instruction *, 16> HotWriters, ColdWriters;
+      bool HotHasLoopLocalAliasScopes = false;
+      for (BasicBlock *BB : HotBlocks)
+        for (Instruction &I : *BB) {
+          if (isa<NoAliasScopeDeclInst>(&I))
+            HotHasLoopLocalAliasScopes = true;
+          if (I.mayWriteToMemory())
+            HotWriters.push_back(&I);
+        }
+      for (BasicBlock *BB : ColdOnlyBlocks)
+        for (Instruction &I : *BB)
+          if (I.mayWriteToMemory())
+            ColdWriters.push_back(&I);
+      if (ColdWriters.empty())
+        continue;
+
+      SmallPtrSet<Instruction *, 16> GuaranteedInHeader;
+      for (Instruction &I : *Header) {
+        if (isa<PHINode>(&I) || I.isTerminator())
+          continue;
+        GuaranteedInHeader.insert(&I);
+        if (!isGuaranteedToTransferExecutionToSuccessor(&I))
+          break;
+      }
+
+      Instruction *PreTerm = Preheader->getTerminator();
+      for (BasicBlock *BB : HotBlocks) {
+        for (Instruction &I : *BB) {
+          auto *LoadI = dyn_cast<LoadInst>(&I);
+          if (!LoadI || !LoadI->isSimple() ||
+              !L->isLoopInvariant(LoadI->getPointerOperand()))
+            continue;
+          bool Guaranteed = GuaranteedInHeader.contains(LoadI);
+          if (!Guaranteed &&
+              !isSafeToSpeculativelyExecute(LoadI, PreTerm, nullptr, &DT))
+            continue;
+          MemoryLocation Loc = MemoryLocation::get(LoadI);
+          if (HotHasLoopLocalAliasScopes) {
+            Loc.AATags.Scope = nullptr;
+            Loc.AATags.NoAlias = nullptr;
+          }
+          bool HotClobbers = any_of(HotWriters, [&](Instruction *W) {
+            return isModSet(BatchAA.getModRefInfo(W, Loc));
+          });
+          if (HotClobbers)
+            continue;
+          bool ColdClobbers = any_of(ColdWriters, [&](Instruction *W) {
+            return isModSet(BatchAA.getModRefInfo(W, Loc));
+          });
+          if (ColdClobbers) {
+            HasProfitableLoad = true;
+            break;
+          }
+        }
+        if (HasProfitableLoad)
+          break;
+      }
+    }
+    if (!HasProfitableLoad)
+      continue;
+
+    // --- Perform the CFG split ---
+    LLVMContext &Ctx = F.getContext();
+
+    // 1. Create OuterHeader between Preheader and Header.
+    BasicBlock *OuterHeader =
+        BasicBlock::Create(Ctx, Header->getName() + ".outer.hdr", &F, Header);
+    DenseMap<PHINode *, PHINode *> HeaderToOuterPHI;
+    for (PHINode &PN : Header->phis()) {
+      Value *PreVal = PN.getIncomingValueForBlock(Preheader);
+      auto *OuterPN = PHINode::Create(PN.getType(), 2, PN.getName() + ".outer",
+                                      OuterHeader);
+      OuterPN->addIncoming(PreVal, Preheader);
+      PN.setIncomingValueForBlock(Preheader, OuterPN);
+      PN.replaceIncomingBlockWith(Preheader, OuterHeader);
+      HeaderToOuterPHI[&PN] = OuterPN;
+    }
+    Instruction *PreTerm = Preheader->getTerminator();
+    PreTerm->replaceSuccessorWith(Header, OuterHeader);
+    auto *OuterBr = UncondBrInst::Create(Header, OuterHeader);
+    OuterBr->setDebugLoc(PreTerm->getDebugLoc());
+
+    // 2. Clone SharedTailBlocks for the cold path and adapt any scoped noalias
+    //    metadata declared within the cloned blocks.
+    ValueToValueMapTy VMap;
+    SmallVector<BasicBlock *, 8> ColdTailBlocks;
+    for (BasicBlock *T : SharedTailBlocks) {
+      BasicBlock *ColdT = CloneBasicBlock(T, VMap, ".coldtail", &F);
+      VMap[T] = ColdT;
+      ColdTailBlocks.push_back(ColdT);
+    }
+    {
+      SmallVector<MDNode *> NoAliasScopes;
+      identifyNoAliasScopesToClone(ColdTailBlocks, NoAliasScopes);
+      if (!NoAliasScopes.empty())
+        cloneAndAdaptNoAliasScopes(NoAliasScopes, ColdTailBlocks, Ctx,
+                                   "coldtail");
+    }
+
+    // 3. Rewire ColdOnlyBlocks -> ColdTailBlocks, update PHIs in both copies,
+    //    and add incoming edges to loop exit PHIs.
+    for (BasicBlock *C : ColdOnlyBlocks) {
+      Instruction *Term = C->getTerminator();
+      for (unsigned S = 0, E = Term->getNumSuccessors(); S < E; ++S) {
+        BasicBlock *Succ = Term->getSuccessor(S);
+        if (SharedTailBlocks.contains(Succ))
+          Term->setSuccessor(S, cast<BasicBlock>(VMap[Succ]));
+      }
+    }
+
+    for (BasicBlock *T : SharedTailBlocks) {
+      BasicBlock *ColdT = cast<BasicBlock>(VMap[T]);
+
+      // Update ColdT's internal successors to point to cloned ColdTailBlocks.
+      Instruction *ColdTerm = ColdT->getTerminator();
+      for (unsigned S = 0, E = ColdTerm->getNumSuccessors(); S < E; ++S) {
+        BasicBlock *Succ = ColdTerm->getSuccessor(S);
+        if (SharedTailBlocks.contains(Succ))
+          ColdTerm->setSuccessor(S, cast<BasicBlock>(VMap[Succ]));
+      }
+
+      // Filter PHIs in ColdT: keep only edges from ColdOnlyBlocks and
+      // SharedTailBlocks (remapping SharedTailBlocks preds to ColdTailBlocks).
+      for (PHINode &ColdPN : ColdT->phis()) {
+        for (int K = static_cast<int>(ColdPN.getNumIncomingValues()) - 1;
+             K >= 0; --K) {
+          BasicBlock *IncBB = ColdPN.getIncomingBlock(K);
+          if (SharedTailBlocks.contains(IncBB))
+            ColdPN.setIncomingBlock(K, cast<BasicBlock>(VMap[IncBB]));
+          else if (!ColdOnlyBlocks.contains(IncBB))
+            ColdPN.removeIncomingValue(K, /*DeletePHIIfEmpty=*/false);
+        }
+      }
+
+      // Filter PHIs in original T: remove edges from ColdOnlyBlocks.
+      for (PHINode &OrigPN : T->phis()) {
+        for (int K = static_cast<int>(OrigPN.getNumIncomingValues()) - 1;
+             K >= 0; --K) {
+          if (ColdOnlyBlocks.contains(OrigPN.getIncomingBlock(K)))
+            OrigPN.removeIncomingValue(K, /*DeletePHIIfEmpty=*/false);
+        }
+      }
+
+      // Update loop exit PHIs for exits reachable from T.
+      SmallPtrSet<BasicBlock *, 4> HandledExits;
+      for (BasicBlock *Succ : successors(T)) {
+        if (L->contains(Succ) || !HandledExits.insert(Succ).second)
+          continue;
+        for (PHINode &ExitPN : Succ->phis()) {
+          SmallVector<Value *, 2> ValsToAdd;
+          for (unsigned K = 0, E = ExitPN.getNumIncomingValues(); K < E; ++K) {
+            if (ExitPN.getIncomingBlock(K) == T) {
+              Value *V = ExitPN.getIncomingValue(K);
+              Value *RemappedV =
+                  VMap.count(V) ? static_cast<Value *>(VMap[V]) : V;
+              ValsToAdd.push_back(RemappedV);
+            }
+          }
+          for (Value *V : ValsToAdd)
+            ExitPN.addIncoming(V, ColdT);
+        }
+      }
+    }
+
+    // 4. Remap operands and debug records inside cloned ColdTailBlocks.
+    remapInstructionsInBlocks(ColdTailBlocks, VMap);
+
+    // 5. Rewire ColdLatch backedge from Header -> OuterHeader with distinct
+    //    llvm.loop metadata, and populate OuterHeader PHIs.
+    BasicBlock *ColdLatch = cast<BasicBlock>(VMap[Latch]);
+    Instruction *ColdLatchTerm = ColdLatch->getTerminator();
+    ColdLatchTerm->replaceSuccessorWith(Header, OuterHeader);
+    if (MDNode *OrigLoopMD = ColdLatchTerm->getMetadata(LLVMContext::MD_loop))
+      ColdLatchTerm->setMetadata(
+          LLVMContext::MD_loop,
+          cloneLoopMetadataForOuterLoop(OrigLoopMD, Ctx));
+    for (PHINode &PN : Header->phis()) {
+      PHINode *OuterPN = HeaderToOuterPHI[&PN];
+      Value *LatchVal = PN.getIncomingValueForBlock(Latch);
+      Value *ColdLatchVal = VMap.count(LatchVal)
+                                ? static_cast<Value *>(VMap[LatchVal])
+                                : LatchVal;
+      OuterPN->addIncoming(ColdLatchVal, ColdLatch);
+    }
+
+    // 6. Rebuild DT & LI (clearing any LoopAnalysisManager entries keyed by
+    //    old Loop* before releasing LoopInfo), form LCSSA, hoist invariant
+    //    loads into OuterHeader, and narrow any invariant header trap exit in
+    //    the new inner loop!
+    auto RebuildLoopState = [&]() {
+      if (LAM)
+        for (Loop *OldL : LI.getLoopsInPreorder())
+          LAM->clear(*OldL, "<possibly invalidated loop>");
+      DT.recalculate(F);
+      assert(DT.verify(DominatorTree::VerificationLevel::Fast) &&
+             "DominatorTree invalid after cold-call loop split");
+      LI.releaseMemory();
+      LI.analyze(DT);
+      if (VerifyLoopInfo)
+        LI.verify();
+      if (Loop *TopL = LI.getLoopFor(OuterHeader)) {
+        while (TopL->getParentLoop())
+          TopL = TopL->getParentLoop();
+        formLCSSARecursively(*TopL, DT, &LI, nullptr);
+        assert(TopL->isRecursivelyLCSSAForm(DT, LI) &&
+               "Loop not in LCSSA form after cold-call loop split");
+      }
+    };
+    RebuildLoopState();
+    if (Loop *InnerL = LI.getLoopFor(Header)) {
+      hoistInvariantInstsFromInnerLoop(*InnerL, OuterHeader, LI, DT, AA);
+      if (narrowInvariantTrapExit(*InnerL, DT))
+        RebuildLoopState();
+    }
+
+    ++NumColdCallLoopsSplit;
+    ChangedAny = true;
+    // Rebuild remaining candidate list cleanly since LI was refreshed.
+    EnqueueCandidates();
+  }
+
+  return ChangedAny;
+}
+
 PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
   bool Changed = false;
+  bool CFGChanged = false;
 
   // Sink single-predecessor alloca stores that became exposed after
   // LowerConstantIntrinsicsPass + SimplifyCFG (e.g. libc++ std::vector
@@ -372,22 +1289,43 @@ PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
       MSSA->verifyMemorySSA();
   }
 
+  if (hasColdCallLoopSplitCandidate(F)) {
+    AAResults &AA = FAM.getResult<AAManager>(F);
+    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+    auto *LAMProxy = FAM.getCachedResult<LoopAnalysisManagerFunctionProxy>(F);
+    LoopAnalysisManager *LAM = LAMProxy ? &LAMProxy->getManager() : nullptr;
+    if (splitColdCallLoopsAndHoist(F, LI, DT, AA, LAM)) {
+      Changed = true;
+      CFGChanged = true;
+    }
+  }
+
   // Enable LoopSink only when runtime profile is available.
   // With static profile, the sinking decision may be sub-optimal.
   if (!F.hasProfileData()) {
     if (!Changed)
       return PreservedAnalyses::all();
+    if (CFGChanged)
+      return PreservedAnalyses::none();
     PreservedAnalyses PA;
     PA.preserveSet<CFGAnalyses>();
     PA.preserve<MemorySSAAnalysis>();
     return PA;
   }
 
+  // If cold-call loop splitting mutated the CFG in a PGO function, invalidate
+  // stale function analyses (BFI/MSSA/etc.) before running regular LoopSink.
+  if (CFGChanged)
+    FAM.invalidate(F, PreservedAnalyses::none());
+
   LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
   // Nothing to do if there are no loops.
   if (LI.empty()) {
     if (!Changed)
       return PreservedAnalyses::all();
+    if (CFGChanged)
+      return PreservedAnalyses::none();
     PreservedAnalyses PA;
     PA.preserveSet<CFGAnalyses>();
     PA.preserve<MemorySSAAnalysis>();
@@ -426,12 +1364,14 @@ PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
   if (!Changed)
     return PreservedAnalyses::all();
 
-  PreservedAnalyses PA;
-  PA.preserveSet<CFGAnalyses>();
-  PA.preserve<MemorySSAAnalysis>();
-
   if (VerifyMemorySSA)
     MSSA.verifyMemorySSA();
 
+  if (CFGChanged)
+    return PreservedAnalyses::none();
+
+  PreservedAnalyses PA;
+  PA.preserveSet<CFGAnalyses>();
+  PA.preserve<MemorySSAAnalysis>();
   return PA;
 }
