@@ -40,6 +40,8 @@ All runtime & linker correctness gates pass **100%**: `708/708` LLVM/Clang `llvm
 - **Post-Inliner `IPSCCP` (no function specialization):** Propagates constants exposed after inlining into non-inlined callees.
 - **Exact `APFloat` FMA Constant-Product Folding (`InstCombineCalls`):** Bit-exact IEEE-754 folding when constant products incur zero rounding.
 - **WholeProgramDevirt FP Constant Propagation:** Extends virtual constant propagation to literal `float`/`double` return values (LTO/ThinLTO) and skips callees without constant-arg call sites.
+- **Guarded Mutual-Recursion `LastCallToStaticBonus` Suppression (`InlineCost`):** Avoids awarding `LastCallToStaticBonus` when force-inlining a guarded sole-call local helper (such as a hash-map `reserve`/`rehash`/`grow` cold path) would turn an otherwise non-self-recursive caller with other call sites directly self-recursive, allowing hot callers (`insert_or_assign`, `push_back`) to inline cleanly into hot loops.
+- **Multi-Predecessor Two-Arm Diamond Store Folding (`SimplifyCFG`):** Converts two-arm diamonds with identical simple-store pointer sequences into branchless `select` + `store` even when the join block has 3+ predecessors (such as loop latches in BVH traversal), with zero speculative stores and strict alignment/metadata preservation.
 - **AArch64 & Middle-End:** Exact `v2i64 -> v2f32` narrowing via `f64`, frame-offset scan pruning, `DSE` underlying-object size caching, `InstCombineVectorOps` redundant insert-from-load elimination, `SROA`/`GVN` hashing fast paths, skipping unused `AnnotationRemarks` analyses.
 - **Clang Frontend:** Fixes quadratic unused-declaration redeclaration walks in `SemaDecl`, plus `SemaConcept`, `Lexer`, `Hashing.h`, and `StringMap` speedups.
 

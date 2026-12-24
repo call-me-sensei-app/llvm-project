@@ -144,6 +144,10 @@ static cl::opt<bool> HoistCondStores(
     "simplifycfg-hoist-cond-stores", cl::Hidden, cl::init(true),
     cl::desc("Hoist conditional stores if an unconditional store precedes"));
 
+static cl::opt<bool> FoldTwoArmDiamondStores(
+    "simplifycfg-fold-two-arm-diamond-stores", cl::Hidden, cl::init(true),
+    cl::desc("Fold two-arm diamonds with matching simple stores into selects"));
+
 static cl::opt<bool> MergeCondStores(
     "simplifycfg-merge-cond-stores", cl::Hidden, cl::init(true),
     cl::desc("Hoist conditional stores even if an unconditional store does not "
@@ -301,6 +305,7 @@ class SimplifyCFGOpt {
                                                    SelectInst *Select,
                                                    IRBuilder<> &Builder);
   bool hoistCommonCodeFromSuccessors(Instruction *TI, bool AllInstsEqOnly);
+  bool foldTwoArmDiamondStores(CondBrInst *BI, IRBuilder<> &Builder);
   bool hoistSuccIdenticalTerminatorToSwitchOrIf(
       Instruction *TI, Instruction *I1,
       SmallVectorImpl<Instruction *> &OtherSuccTIs);
@@ -8710,6 +8715,133 @@ static bool mergeNestedCondBranch(CondBrInst *BI) {
   return true;
 }
 
+/// Fold a two-arm diamond whose single-predecessor arms both branch
+/// unconditionally to the same successor (even when that successor has other
+/// predecessors, e.g. a loop latch) and perform identical sequences of simple
+/// stores to the exact same addresses, converting the branch into selects +
+/// stores. Because both arms unconditionally store to the exact same pointer
+/// operands in the same order, no speculative memory access or data race is
+/// introduced.
+bool SimplifyCFGOpt::foldTwoArmDiamondStores(CondBrInst *BI,
+                                             IRBuilder<> &Builder) {
+  BasicBlock *BB = BI->getParent();
+  BasicBlock *TBB = BI->getSuccessor(0);
+  BasicBlock *FBB = BI->getSuccessor(1);
+  if (TBB == FBB || TBB->hasAddressTaken() || FBB->hasAddressTaken())
+    return false;
+  if (TBB->getSinglePredecessor() != BB || FBB->getSinglePredecessor() != BB)
+    return false;
+  if (llvm::is_contained(LoopHeaders, TBB) ||
+      llvm::is_contained(LoopHeaders, FBB))
+    return false;
+  if (isa<PHINode>(TBB->begin()) || isa<PHINode>(FBB->begin()))
+    return false;
+
+  auto *TBr = dyn_cast<UncondBrInst>(TBB->getTerminator());
+  auto *FBr = dyn_cast<UncondBrInst>(FBB->getTerminator());
+  if (!TBr || !FBr)
+    return false;
+  BasicBlock *SuccBB = TBr->getSuccessor();
+  if (SuccBB != FBr->getSuccessor() || SuccBB == BB || SuccBB == TBB ||
+      SuccBB == FBB)
+    return false;
+  // Simple 2-predecessor diamonds are already handled by
+  // sinkCommonCodeFromPredecessors + FoldTwoEntryPHINode. Focus on
+  // multi-predecessor joins (e.g. loop latches) where sinking stops.
+  if (!SuccBB->hasNPredecessorsOrMore(3))
+    return false;
+  if (llvm::is_contained(predecessors(SuccBB), BB))
+    return false;
+
+  SmallVector<StoreInst *, 4> TStores, FStores;
+  constexpr unsigned MaxDiamondStores = 4;
+  for (Instruction &I : *TBB) {
+    if (&I == TBr)
+      break;
+    auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI || !SI->isSimple() || TStores.size() >= MaxDiamondStores)
+      return false;
+    TStores.push_back(SI);
+  }
+  for (Instruction &I : *FBB) {
+    if (&I == FBr)
+      break;
+    auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI || !SI->isSimple() || FStores.size() >= MaxDiamondStores)
+      return false;
+    FStores.push_back(SI);
+  }
+  if (TStores.empty() || TStores.size() != FStores.size())
+    return false;
+
+  unsigned NumSelects = 0;
+  constexpr unsigned MaxSelects = 4;
+  for (size_t i = 0; i < TStores.size(); ++i) {
+    StoreInst *ST = TStores[i];
+    StoreInst *SF = FStores[i];
+    if (ST->getPointerOperand() != SF->getPointerOperand())
+      return false;
+    Value *VT = ST->getValueOperand();
+    Value *VF = SF->getValueOperand();
+    if (VT->getType() != VF->getType() || VT->getType()->isTokenTy())
+      return false;
+    if (VT != VF)
+      ++NumSelects;
+  }
+  for (PHINode &PN : SuccBB->phis()) {
+    Value *VT = PN.getIncomingValueForBlock(TBB);
+    Value *VF = PN.getIncomingValueForBlock(FBB);
+    if (VT != VF) {
+      if (VT->getType()->isTokenTy())
+        return false;
+      ++NumSelects;
+    }
+  }
+  if (NumSelects == 0 || NumSelects > MaxSelects)
+    return false;
+
+  Value *Cond = BI->getCondition();
+  Builder.SetInsertPoint(BI);
+  for (size_t i = 0; i < TStores.size(); ++i) {
+    StoreInst *ST = TStores[i];
+    StoreInst *SF = FStores[i];
+    Value *VT = ST->getValueOperand();
+    Value *VF = SF->getValueOperand();
+    DebugLoc MergedDL =
+        DebugLoc::getMergedLocation(ST->getDebugLoc(), SF->getDebugLoc());
+    Builder.SetCurrentDebugLocation(MergedDL);
+    Value *Val = (VT == VF) ? VT : Builder.CreateSelect(Cond, VT, VF);
+    StoreInst *NewS = Builder.CreateAlignedStore(
+        Val, ST->getPointerOperand(), std::min(ST->getAlign(), SF->getAlign()));
+    combineMetadataForCSE(ST, SF, /*DoesKMove=*/true);
+    NewS->copyMetadata(*ST);
+    NewS->setDebugLoc(MergedDL);
+  }
+
+  Builder.SetCurrentDebugLocation(BI->getDebugLoc());
+  for (PHINode &PN : SuccBB->phis()) {
+    Value *VT = PN.getIncomingValueForBlock(TBB);
+    Value *VF = PN.getIncomingValueForBlock(FBB);
+    Value *Merged = (VT == VF) ? VT : Builder.CreateSelect(Cond, VT, VF);
+    int IdxT = PN.getBasicBlockIndex(TBB);
+    PN.setIncomingBlock(IdxT, BB);
+    PN.setIncomingValue(IdxT, Merged);
+    PN.removeIncomingValue(FBB, /*DeletePHIIfEmpty=*/false);
+  }
+
+  Builder.CreateBr(SuccBB);
+  BI->eraseFromParent();
+
+  // Leave TBB and FBB empty and unreachable so SimplifyCFG's main loop reaps
+  // them without invalidating block iterators or SuccBB's updated PHIs.
+  for (BasicBlock *DeadBB : {TBB, FBB}) {
+    while (!DeadBB->empty())
+      DeadBB->back().eraseFromParent();
+    new UnreachableInst(DeadBB->getContext(), DeadBB);
+  }
+  return true;
+}
+
 bool SimplifyCFGOpt::simplifyCondBranch(CondBrInst *BI, IRBuilder<> &Builder) {
   assert(
       !isa<ConstantInt>(BI->getCondition()) &&
@@ -8776,6 +8908,10 @@ bool SimplifyCFGOpt::simplifyCondBranch(CondBrInst *BI, IRBuilder<> &Builder) {
     if (BI->getSuccessor(1)->getSinglePredecessor()) {
       if (HoistCommon &&
           hoistCommonCodeFromSuccessors(BI, !Options.HoistCommonInsts))
+        return requestResimplify();
+
+      if (Options.SinkCommonInsts && Options.SpeculateBlocks &&
+          FoldTwoArmDiamondStores && foldTwoArmDiamondStores(BI, Builder))
         return requestResimplify();
 
       if (BI && Options.HoistLoadsStoresWithCondFaulting &&
