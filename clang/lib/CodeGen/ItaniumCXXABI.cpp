@@ -2257,6 +2257,15 @@ getVCallTypeTestClass(CodeGenFunction &CGF, const CXXMethodDecl *MethodDecl,
   if (!ObjectExpr)
     return DeclClass;
 
+  if (!CGF.SanOpts.has(SanitizerKind::CFIVCall)) {
+    if (const CXXRecordDecl *ExactRD =
+            CGF.getLocalExactDynamicClassType(ObjectExpr)) {
+      if (CodeGenFunction::isZeroOffsetPrimaryBase(CGF.getContext(), DeclClass,
+                                                   ExactRD))
+        return ExactRD;
+    }
+  }
+
   // Virtual calls are emitted with a derived-to-base cast for the object
   // argument to the class type that declares the function. If we want to
   // use a type that is not just the declaring class, we have to look through

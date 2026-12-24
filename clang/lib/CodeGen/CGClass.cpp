@@ -22,7 +22,9 @@
 #include "clang/AST/CharUnits.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
+#include "clang/AST/StmtOpenMP.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
 #include "clang/CodeGenUtils/ClassUtils.h"
@@ -2789,6 +2791,424 @@ LeastDerivedClassWithSameLayout(const CXXRecordDecl *RD) {
 
   return LeastDerivedClassWithSameLayout(
       RD->bases_begin()->getType()->getAsCXXRecordDecl());
+}
+
+bool CodeGenFunction::isZeroOffsetPrimaryBase(const ASTContext &Ctx,
+                                              const CXXRecordDecl *Base,
+                                              const CXXRecordDecl *Derived) {
+  if (!Base || !Derived || !Derived->isCompleteDefinition())
+    return false;
+  const CXXRecordDecl *Cur = Derived;
+  unsigned Depth = 0;
+  while (Cur && Depth++ < 64) {
+    if (declaresSameEntity(Cur, Base))
+      return true;
+    if (!Cur->isCompleteDefinition())
+      return false;
+    const ASTRecordLayout &Layout = Ctx.getASTRecordLayout(Cur);
+    if (Layout.isPrimaryBaseVirtual())
+      return false;
+    Cur = Layout.getPrimaryBase();
+  }
+  return false;
+}
+
+/// Return true if no user code can execute while an object of \p DerivedRD has
+/// the dynamic type of any proper base class of \p DerivedRD (i.e. all proper
+/// bases have only defaulted/deleted constructors, defaulted/deleted destructors,
+/// and trivial fields without non-constant in-class initializers).
+static bool hasOnlyTrivialBaseStructors(const CXXRecordDecl *DerivedRD,
+                                        ASTContext &Ctx) {
+  if (!DerivedRD || !DerivedRD->isCompleteDefinition() ||
+      DerivedRD->getNumVBases() != 0)
+    return false;
+
+  llvm::SmallVector<const CXXRecordDecl *, 8> Worklist;
+  llvm::SmallPtrSet<const CXXRecordDecl *, 8> Visited;
+  for (const CXXBaseSpecifier &BS : DerivedRD->bases()) {
+    if (BS.isVirtual())
+      return false;
+    const CXXRecordDecl *BaseRD = BS.getType()->getAsCXXRecordDecl();
+    if (!BaseRD || !BaseRD->isCompleteDefinition())
+      return false;
+    if (Visited.insert(BaseRD).second)
+      Worklist.push_back(BaseRD);
+  }
+
+  while (!Worklist.empty()) {
+    const CXXRecordDecl *B = Worklist.pop_back_val();
+    if (B->getNumVBases() != 0)
+      return false;
+    for (const CXXConstructorDecl *CD : B->ctors()) {
+      if (!CD->isDefaulted() && !CD->isDeleted())
+        return false;
+    }
+    for (const Decl *D : B->decls()) {
+      if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(D)) {
+        if (isa<CXXConstructorDecl>(FTD->getTemplatedDecl()))
+          return false;
+      } else if (isa<ConstructorUsingShadowDecl>(D)) {
+        return false;
+      }
+    }
+    if (const CXXDestructorDecl *DD = B->getDestructor()) {
+      if (!DD->isDefaulted() && !DD->isDeleted())
+        return false;
+    }
+    for (const FieldDecl *FD : B->fields()) {
+      if (!FD->getType().isTrivialType(Ctx))
+        return false;
+      if (const Expr *InClassInit = FD->getInClassInitializer()) {
+        if (InClassInit->isValueDependent() ||
+            !InClassInit->isConstantInitializer(Ctx, /*ForRef=*/false))
+          return false;
+      }
+    }
+    for (const CXXBaseSpecifier &BS : B->bases()) {
+      if (BS.isVirtual())
+        return false;
+      const CXXRecordDecl *NextB = BS.getType()->getAsCXXRecordDecl();
+      if (!NextB || !NextB->isCompleteDefinition())
+        return false;
+      if (Visited.insert(NextB).second)
+        Worklist.push_back(NextB);
+    }
+  }
+  return true;
+}
+
+/// Return true if \p E is directly an explicit cast or unsafe cast kind
+/// (bitcast, downcast, dynamic_cast, or int-to-ptr).
+static bool isUnsafeCastOrigin(const Expr *E) {
+  if (!E)
+    return true;
+  E = E->IgnoreParens();
+  if (isa<ExplicitCastExpr>(E))
+    return true;
+  if (const auto *CE = dyn_cast<CastExpr>(E)) {
+    CastKind CK = CE->getCastKind();
+    if (CK == CK_BitCast || CK == CK_BaseToDerived || CK == CK_Dynamic ||
+        CK == CK_LValueBitCast || CK == CK_IntegralToPointer)
+      return true;
+  }
+  return false;
+}
+
+/// If \p VD is a local Base* or Base& variable initialized from a safe
+/// non-virtual zero-offset derived-to-base upcast of a glvalue of an
+/// effectively-final class, return that derived CXXRecordDecl.
+static const CXXRecordDecl *extractFinalGlvalueUpcast(const VarDecl *VD,
+                                                      ASTContext &Ctx) {
+  if (!VD || !VD->isLocalVarDecl() || VD->isStaticLocal() ||
+      VD->hasExternalStorage() || !VD->hasInit())
+    return nullptr;
+  QualType VDTy = VD->getType();
+  if (VDTy.isVolatileQualified())
+    return nullptr;
+
+  bool IsPtr = false;
+  const CXXRecordDecl *BaseRD = nullptr;
+  if (VDTy->isPointerType()) {
+    IsPtr = true;
+    BaseRD = VDTy->getPointeeCXXRecordDecl();
+  } else if (VDTy->isLValueReferenceType()) {
+    BaseRD = VDTy->getPointeeCXXRecordDecl();
+  } else {
+    return nullptr;
+  }
+
+  if (!BaseRD || !BaseRD->isCompleteDefinition() || !BaseRD->isDynamicClass() ||
+      BaseRD->isEffectivelyFinal())
+    return nullptr;
+
+  const Expr *Init = VD->getInit()->IgnoreParens();
+  while (const auto *NoOp = dyn_cast<ImplicitCastExpr>(Init)) {
+    if (NoOp->getCastKind() != CK_NoOp)
+      break;
+    Init = NoOp->getSubExpr()->IgnoreParens();
+  }
+
+  const auto *Upcast = dyn_cast<CastExpr>(Init);
+  if (!Upcast || isa<CStyleCastExpr>(Upcast) ||
+      isa<CXXReinterpretCastExpr>(Upcast))
+    return nullptr;
+  if (Upcast->getCastKind() != CK_DerivedToBase &&
+      Upcast->getCastKind() != CK_UncheckedDerivedToBase)
+    return nullptr;
+
+  for (const CXXBaseSpecifier *BS : Upcast->path()) {
+    if (BS->isVirtual())
+      return nullptr;
+  }
+
+  const Expr *Sub = Upcast->getSubExpr()->IgnoreParens();
+  while (const auto *NoOp = dyn_cast<ImplicitCastExpr>(Sub)) {
+    if (NoOp->getCastKind() != CK_NoOp)
+      break;
+    Sub = NoOp->getSubExpr()->IgnoreParens();
+  }
+
+  const Expr *Glval = nullptr;
+  if (IsPtr) {
+    if (const auto *UO = dyn_cast<UnaryOperator>(Sub)) {
+      if (UO->getOpcode() == UO_AddrOf)
+        Glval = UO->getSubExpr()->IgnoreParens();
+    } else if (const auto *Call = dyn_cast<CallExpr>(Sub)) {
+      unsigned BID = Call->getBuiltinCallee();
+      if ((BID == Builtin::BIaddressof || BID == Builtin::BI__addressof ||
+           BID == Builtin::BI__builtin_addressof) &&
+          Call->getNumArgs() == 1)
+        Glval = Call->getArg(0)->IgnoreParens();
+    }
+  } else {
+    if (Sub->isGLValue())
+      Glval = Sub;
+  }
+  if (!Glval)
+    return nullptr;
+
+  while (const auto *NoOp = dyn_cast<ImplicitCastExpr>(Glval)) {
+    if (NoOp->getCastKind() != CK_NoOp)
+      break;
+    Glval = NoOp->getSubExpr()->IgnoreParens();
+  }
+  if (isa<CastExpr>(Glval))
+    return nullptr;
+
+  if (const auto *Deref = dyn_cast<UnaryOperator>(Glval)) {
+    if (Deref->getOpcode() == UO_Deref) {
+      const Expr *Ptr = Deref->getSubExpr()->IgnoreParens();
+      while (const auto *ICE = dyn_cast<ImplicitCastExpr>(Ptr)) {
+        if (ICE->getCastKind() != CK_LValueToRValue &&
+            ICE->getCastKind() != CK_NoOp)
+          break;
+        Ptr = ICE->getSubExpr()->IgnoreParens();
+      }
+      if (isUnsafeCastOrigin(Ptr))
+        return nullptr;
+    }
+  } else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Glval)) {
+    const Expr *Ptr = ASE->getBase()->IgnoreParens();
+    while (const auto *ICE = dyn_cast<ImplicitCastExpr>(Ptr)) {
+      if (ICE->getCastKind() != CK_LValueToRValue &&
+          ICE->getCastKind() != CK_NoOp)
+        break;
+      Ptr = ICE->getSubExpr()->IgnoreParens();
+    }
+    if (isUnsafeCastOrigin(Ptr))
+      return nullptr;
+  } else if (const auto *DRE = dyn_cast<DeclRefExpr>(Glval)) {
+    if (const auto *RefVD = dyn_cast<VarDecl>(DRE->getDecl())) {
+      if (RefVD->getType()->isReferenceType() && RefVD->hasInit() &&
+          isUnsafeCastOrigin(RefVD->getInit()))
+        return nullptr;
+    }
+  }
+
+  const CXXRecordDecl *DerivedRD = Glval->getType()->getAsCXXRecordDecl();
+  if (!DerivedRD || declaresSameEntity(DerivedRD, BaseRD) ||
+      !DerivedRD->isCompleteDefinition() || !DerivedRD->isEffectivelyFinal() ||
+      DerivedRD->getNumVBases() != 0)
+    return nullptr;
+
+  if (!CodeGenFunction::isZeroOffsetPrimaryBase(Ctx, BaseRD, DerivedRD))
+    return nullptr;
+
+  if (!hasOnlyTrivialBaseStructors(DerivedRD, Ctx))
+    return nullptr;
+
+  return DerivedRD;
+}
+
+namespace {
+/// RecursiveASTVisitor that checks whether local pointer variable \p VD is
+/// strictly read via lvalue-to-rvalue conversion within a compound statement.
+/// Bails conservatively on any construct that may hide side-effecting
+/// subexpressions or variably-modified types (OpaqueValueExpr,
+/// ArrayInitLoopExpr, PseudoObjectExpr, VLAs, blocks, asm, coroutines, OpenMP)
+/// or exceeds the traversal budget.
+class LocalPointerUnmodifiedVisitor
+    : public RecursiveASTVisitor<LocalPointerUnmodifiedVisitor> {
+  using Base = RecursiveASTVisitor<LocalPointerUnmodifiedVisitor>;
+  const VarDecl *VD;
+  unsigned VisitedNodes = 0;
+  bool Unsafe = false;
+
+  bool checkBudget() {
+    if (++VisitedNodes > 512) {
+      Unsafe = true;
+      return false;
+    }
+    return true;
+  }
+
+public:
+  explicit LocalPointerUnmodifiedVisitor(const VarDecl *VD) : VD(VD) {}
+
+  bool isSafe() const { return !Unsafe; }
+  bool shouldVisitImplicitCode() const { return true; }
+  bool shouldVisitLambdaBody() const { return true; }
+
+  bool TraverseStmt(Stmt *S) {
+    if (!S)
+      return true;
+    if (!checkBudget())
+      return false;
+    if (isa<OpaqueValueExpr>(S) || isa<ArrayInitLoopExpr>(S) ||
+        isa<PseudoObjectExpr>(S) || isa<BlockExpr>(S) ||
+        isa<CapturedStmt>(S) || isa<AsmStmt>(S) ||
+        isa<CoroutineBodyStmt>(S) || isa<OMPExecutableDirective>(S)) {
+      Unsafe = true;
+      return false;
+    }
+    if (auto *ICE = dyn_cast<ImplicitCastExpr>(S)) {
+      if (ICE->getCastKind() == CK_LValueToRValue) {
+        const Expr *Sub = ICE->getSubExpr()->IgnoreParens();
+        if (const auto *DRE = dyn_cast<DeclRefExpr>(Sub)) {
+          if (DRE->getDecl() == VD)
+            return true; // Pure value read of VD.
+        }
+      }
+    }
+    return Base::TraverseStmt(S);
+  }
+
+  bool TraverseDecl(Decl *D) {
+    if (!D)
+      return true;
+    if (!checkBudget())
+      return false;
+    if (const auto *V = dyn_cast<ValueDecl>(D)) {
+      if (V->getType()->isVariablyModifiedType()) {
+        Unsafe = true;
+        return false;
+      }
+    } else if (const auto *TD = dyn_cast<TypedefNameDecl>(D)) {
+      if (TD->getUnderlyingType()->isVariablyModifiedType()) {
+        Unsafe = true;
+        return false;
+      }
+    }
+    return Base::TraverseDecl(D);
+  }
+
+  bool TraverseType(QualType T, bool TraverseQualifier = true) {
+    if (!T.isNull() && T->isVariablyModifiedType()) {
+      Unsafe = true;
+      return false;
+    }
+    return true;
+  }
+
+  bool TraverseTypeLoc(TypeLoc TL, bool TraverseQualifier = true) {
+    if (!TL.isNull() && TL.getType()->isVariablyModifiedType()) {
+      Unsafe = true;
+      return false;
+    }
+    return true;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr *DRE) {
+    if (DRE->getDecl() == VD) {
+      Unsafe = true;
+      return false;
+    }
+    return true;
+  }
+
+  bool VisitLambdaExpr(LambdaExpr *LE) {
+    for (const LambdaCapture &Cap : LE->captures()) {
+      if (Cap.capturesVariable() && Cap.getCapturedVar() == VD) {
+        Unsafe = true;
+        return false;
+      }
+    }
+    return true;
+  }
+};
+} // namespace
+
+/// Return true if local pointer variable \p VD is only ever read by lvalue-to-
+/// rvalue conversion within \p Scope (never assigned, address-taken, bound to
+/// a reference, or captured by a lambda/block).
+static bool isLocalPointerUnmodifiedInStmt(const VarDecl *VD,
+                                           const Stmt *Scope) {
+  LocalPointerUnmodifiedVisitor Visitor(VD);
+  Visitor.TraverseStmt(const_cast<Stmt *>(Scope));
+  return Visitor.isSafe();
+}
+
+void CodeGenFunction::collectLocalExactDynamicTypes(
+    const CompoundStmt &S, llvm::SmallVectorImpl<const VarDecl *> &Added) {
+  // Skip under OpenMP: directives like `single firstprivate(ref)` or
+  // `for private(ref)` materialize sliced Base private copies inside the same
+  // CodeGenFunction while AST references still point at the original VarDecl.
+  if (getLangOpts().OpenMP || SanOpts.has(SanitizerKind::CFIVCall) ||
+      SanOpts.has(SanitizerKind::CFINVCall) ||
+      isa_and_nonnull<CXXConstructorDecl>(CurCodeDecl) ||
+      isa_and_nonnull<CXXDestructorDecl>(CurCodeDecl))
+    return;
+
+  ASTContext &Ctx = getContext();
+  for (const Stmt *Child : S.body()) {
+    const auto *DS = dyn_cast<DeclStmt>(Child);
+    if (!DS)
+      continue;
+    for (const Decl *D : DS->decls()) {
+      const auto *VD = dyn_cast<VarDecl>(D);
+      if (!VD)
+        continue;
+      const CXXRecordDecl *DerivedRD = extractFinalGlvalueUpcast(VD, Ctx);
+      if (!DerivedRD)
+        continue;
+      if (VD->getType()->isPointerType() &&
+          !isLocalPointerUnmodifiedInStmt(VD, &S))
+        continue;
+      if (!LocalExactDynamicTypes)
+        LocalExactDynamicTypes = std::make_unique<
+            llvm::DenseMap<const VarDecl *, const CXXRecordDecl *>>();
+      if (LocalExactDynamicTypes->try_emplace(VD, DerivedRD).second)
+        Added.push_back(VD);
+    }
+  }
+}
+
+const CXXRecordDecl *
+CodeGenFunction::getLocalExactDynamicClassType(const Expr *Base) const {
+  if (!LocalExactDynamicTypes || LocalExactDynamicTypes->empty() || !Base)
+    return nullptr;
+  const Expr *E = Base->IgnoreParens();
+  bool SawL2R = false;
+  while (const auto *ICE = dyn_cast<ImplicitCastExpr>(E)) {
+    CastKind CK = ICE->getCastKind();
+    if (CK == CK_NoOp) {
+      E = ICE->getSubExpr()->IgnoreParens();
+      continue;
+    }
+    if (CK == CK_LValueToRValue && !SawL2R) {
+      SawL2R = true;
+      E = ICE->getSubExpr()->IgnoreParens();
+      continue;
+    }
+    if (CK == CK_UncheckedDerivedToBase || CK == CK_DerivedToBase) {
+      bool HasVirtual = false;
+      for (const CXXBaseSpecifier *BS : ICE->path())
+        if (BS->isVirtual())
+          HasVirtual = true;
+      if (HasVirtual)
+        return nullptr;
+      E = ICE->getSubExpr()->IgnoreParens();
+      continue;
+    }
+    break;
+  }
+  const auto *DRE = dyn_cast<DeclRefExpr>(E);
+  if (!DRE)
+    return nullptr;
+  const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+  if (!VD)
+    return nullptr;
+  return LocalExactDynamicTypes->lookup(VD);
 }
 
 void CodeGenFunction::EmitTypeMetadataCodeForVCall(const CXXRecordDecl *RD,

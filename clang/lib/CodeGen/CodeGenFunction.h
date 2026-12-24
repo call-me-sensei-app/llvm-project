@@ -2663,6 +2663,27 @@ public:
                        llvm::Value *VTable, llvm::Value *TypeTest,
                        SourceLocation Loc, bool UseCrossDsoSlowPath);
 
+  /// Lazily allocated map of unmodified local pointer/reference variables
+  /// initialized from a safe non-virtual derived-to-base upcast of a glvalue
+  /// of an effectively-final class to that exact derived CXXRecordDecl.
+  std::unique_ptr<llvm::DenseMap<const VarDecl *, const CXXRecordDecl *>>
+      LocalExactDynamicTypes;
+
+  /// Collect any eligible unmodified local variables in \p S into
+  /// LocalExactDynamicTypes, appending the inserted VarDecls to \p Added.
+  void collectLocalExactDynamicTypes(
+      const CompoundStmt &S, llvm::SmallVectorImpl<const VarDecl *> &Added);
+
+  /// If \p Base is a read of an unmodified local variable tracked in
+  /// LocalExactDynamicTypes, return its exact derived CXXRecordDecl.
+  const CXXRecordDecl *getLocalExactDynamicClassType(const Expr *Base) const;
+
+  /// Return true if \p Base is a non-virtual primary (offset-0) base of
+  /// \p Derived (or the same class).
+  static bool isZeroOffsetPrimaryBase(const ASTContext &Ctx,
+                                      const CXXRecordDecl *Base,
+                                      const CXXRecordDecl *Derived);
+
   /// If whole-program virtual table optimization is enabled, emit an assumption
   /// that VTable is a member of RD's type identifier. Or, if vptr CFI is
   /// enabled, emit a check that VTable is a member of RD's type identifier.

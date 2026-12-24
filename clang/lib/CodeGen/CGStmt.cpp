@@ -588,6 +588,18 @@ Address
 CodeGenFunction::EmitCompoundStmtWithoutScope(const CompoundStmt &S,
                                               bool GetLast,
                                               AggValueSlot AggSlot) {
+  llvm::SmallVector<const VarDecl *, 4> AddedExactDynamicTypes;
+  if (CGM.getCodeGenOpts().OptimizationLevel > 0)
+    collectLocalExactDynamicTypes(S, AddedExactDynamicTypes);
+  struct ExactTypeScopeCleanup {
+    CodeGenFunction &CGF;
+    llvm::SmallVectorImpl<const VarDecl *> &Added;
+    ~ExactTypeScopeCleanup() {
+      if (!Added.empty() && CGF.LocalExactDynamicTypes)
+        for (const VarDecl *VD : Added)
+          CGF.LocalExactDynamicTypes->erase(VD);
+    }
+  } ExactTypeGuard{*this, AddedExactDynamicTypes};
 
   for (CompoundStmt::const_body_iterator I = S.body_begin(),
                                          E = S.body_end() - GetLast;

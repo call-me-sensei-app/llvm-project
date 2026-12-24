@@ -250,6 +250,42 @@ RValue CodeGenFunction::EmitCXXMemberOrOperatorMemberCallExpr(
     }
   }
 
+  if (CanUseVirtualCall && !DevirtualizedMethod && !getLangOpts().AppleKext &&
+      !isa<CXXDestructorDecl>(MD) && !SanOpts.has(SanitizerKind::CFIVCall) &&
+      !SanOpts.has(SanitizerKind::CFINVCall) && LocalExactDynamicTypes &&
+      !LocalExactDynamicTypes->empty()) {
+    if (const CXXRecordDecl *ExactRD = getLocalExactDynamicClassType(Base)) {
+      if (const CXXMethodDecl *Resolved =
+              MD->getCorrespondingMethodInClass(ExactRD)) {
+        const CXXRecordDecl *ResolvedClass = Resolved->getParent();
+        const CXXRecordDecl *BaseClass = getCXXRecord(Base);
+        GVALinkage ResolvedLinkage =
+            getContext().GetGVALinkageForFunction(Resolved);
+        bool CanEmitResolvedDirectly =
+            Resolved->hasBody() &&
+            (Resolved->isUsed() ||
+             (!Resolved->isImplicit() && !Resolved->isDefaulted() &&
+              !Resolved->isTemplated() &&
+              !Resolved->getInstantiatedFromMemberFunction() &&
+              !Resolved->isFunctionTemplateSpecialization() &&
+              (ResolvedLinkage == GVA_Internal ||
+               ResolvedLinkage == GVA_DiscardableODR)));
+        if (!Resolved->isPureVirtual() && !Resolved->isDeleted() &&
+            !Resolved->isMultiVersion() && !Resolved->isConsteval() &&
+            CanEmitResolvedDirectly &&
+            Resolved->getReturnType().getCanonicalType() ==
+                MD->getReturnType().getCanonicalType() &&
+            Resolved->getType()->castAs<FunctionProtoType>()->getCallConv() ==
+                MD->getType()->castAs<FunctionProtoType>()->getCallConv() &&
+            BaseClass &&
+            isZeroOffsetPrimaryBase(getContext(), BaseClass, ExactRD) &&
+            isZeroOffsetPrimaryBase(getContext(), ResolvedClass, ExactRD)) {
+          DevirtualizedMethod = Resolved;
+        }
+      }
+    }
+  }
+
   bool TrivialAssignment = MD->isMemcpyEquivalentSpecialMember(getContext());
 
   // C++17 demands that we evaluate the RHS of a (possibly-compound) assignment
