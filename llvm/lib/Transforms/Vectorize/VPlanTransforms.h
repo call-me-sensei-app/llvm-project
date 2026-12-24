@@ -377,6 +377,14 @@ struct VPlanTransforms {
           &InterleaveGroups,
       const bool &EpilogueAllowed);
 
+  /// Forward same-iteration stores to identical-address loads within a vector
+  /// VPlan basic block when runtime pointer checks and/or strided modular
+  /// disjointness prove no intervening store can alias in the vector loop.
+  static void forwardSameIterationStores(VPlan &Plan,
+                                         const LoopVectorizationLegality &Legal,
+                                         PredicatedScalarEvolution &PSE,
+                                         const Loop &OrigLoop);
+
   /// Transform widen memory recipes into strided access recipes when legal
   /// and profitable. Clamps \p Range to maintain consistency with widen
   /// decisions of \p Plan, and uses \p Ctx to evaluate the cost.

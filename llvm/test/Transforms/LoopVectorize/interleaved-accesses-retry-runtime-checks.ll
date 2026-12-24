@@ -39,8 +39,6 @@ define void @dep_between_interleaved_store_and_load_with_runtime_checks(ptr %a, 
 ; CHECK-NEXT:    store i32 1, ptr [[TMP8]], align 4, !alias.scope [[META0]], !noalias [[META3]]
 ; CHECK-NEXT:    store i32 1, ptr [[TMP9]], align 4, !alias.scope [[META0]], !noalias [[META3]]
 ; CHECK-NEXT:    store i32 1, ptr [[TMP10]], align 4, !alias.scope [[META0]], !noalias [[META3]]
-; CHECK-NEXT:    [[WIDE_VEC:%.*]] = load <8 x i32>, ptr [[TMP4]], align 4, !alias.scope [[META0]], !noalias [[META3]]
-; CHECK-NEXT:    [[STRIDED_VEC:%.*]] = shufflevector <8 x i32> [[WIDE_VEC]], <8 x i32> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
 ; CHECK-NEXT:    [[TMP11:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[INDEX]], i64 1
 ; CHECK-NEXT:    [[TMP12:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[TMP15]], i64 1
 ; CHECK-NEXT:    [[TMP13:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[TMP16]], i64 1
@@ -50,7 +48,7 @@ define void @dep_between_interleaved_store_and_load_with_runtime_checks(ptr %a, 
 ; CHECK-NEXT:    store i32 3, ptr [[TMP13]], align 4, !alias.scope [[META0]], !noalias [[META3]]
 ; CHECK-NEXT:    store i32 3, ptr [[TMP14]], align 4, !alias.scope [[META0]], !noalias [[META3]]
 ; CHECK-NEXT:    [[TMP5:%.*]] = getelementptr inbounds i32, ptr [[B]], i64 [[INDEX]]
-; CHECK-NEXT:    store <4 x i32> [[STRIDED_VEC]], ptr [[TMP5]], align 4, !alias.scope [[META6:![0-9]+]], !noalias [[META7:![0-9]+]]
+; CHECK-NEXT:    store <4 x i32> splat (i32 1), ptr [[TMP5]], align 4, !alias.scope [[META6:![0-9]+]], !noalias [[META7:![0-9]+]]
 ; CHECK-NEXT:    [[TMP6:%.*]] = getelementptr inbounds i32, ptr [[B_OFF]], i64 [[INDEX]]
 ; CHECK-NEXT:    store <4 x i32> zeroinitializer, ptr [[TMP6]], align 4, !alias.scope [[META7]]
 ; CHECK-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 4
@@ -112,8 +110,6 @@ define void @dep_between_interleaved_store_and_load_with_unknown_dep_same_object
 ; CHECK-NEXT:    store i32 1, ptr [[TMP9]], align 4, !alias.scope [[META12]], !noalias [[META15]]
 ; CHECK-NEXT:    store i32 1, ptr [[TMP10]], align 4, !alias.scope [[META12]], !noalias [[META15]]
 ; CHECK-NEXT:    store i32 1, ptr [[TMP11]], align 4, !alias.scope [[META12]], !noalias [[META15]]
-; CHECK-NEXT:    [[WIDE_VEC:%.*]] = load <8 x i32>, ptr [[TMP8]], align 4, !alias.scope [[META12]], !noalias [[META15]]
-; CHECK-NEXT:    [[STRIDED_VEC:%.*]] = shufflevector <8 x i32> [[WIDE_VEC]], <8 x i32> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
 ; CHECK-NEXT:    [[TMP12:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[INDEX]], i64 1
 ; CHECK-NEXT:    [[TMP13:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[TMP5]], i64 1
 ; CHECK-NEXT:    [[TMP14:%.*]] = getelementptr inbounds [2 x i32], ptr [[A]], i64 [[TMP6]], i64 1
@@ -126,14 +122,10 @@ define void @dep_between_interleaved_store_and_load_with_unknown_dep_same_object
 ; CHECK-NEXT:    [[TMP17:%.*]] = getelementptr inbounds [2 x i32], ptr [[A_OFF]], i64 [[TMP5]]
 ; CHECK-NEXT:    [[TMP18:%.*]] = getelementptr inbounds [2 x i32], ptr [[A_OFF]], i64 [[TMP6]]
 ; CHECK-NEXT:    [[TMP19:%.*]] = getelementptr inbounds [2 x i32], ptr [[A_OFF]], i64 [[TMP7]]
-; CHECK-NEXT:    [[TMP20:%.*]] = extractelement <4 x i32> [[STRIDED_VEC]], i64 0
-; CHECK-NEXT:    store i32 [[TMP20]], ptr [[TMP16]], align 4, !alias.scope [[META15]]
-; CHECK-NEXT:    [[TMP21:%.*]] = extractelement <4 x i32> [[STRIDED_VEC]], i64 1
-; CHECK-NEXT:    store i32 [[TMP21]], ptr [[TMP17]], align 4, !alias.scope [[META15]]
-; CHECK-NEXT:    [[TMP22:%.*]] = extractelement <4 x i32> [[STRIDED_VEC]], i64 2
-; CHECK-NEXT:    store i32 [[TMP22]], ptr [[TMP18]], align 4, !alias.scope [[META15]]
-; CHECK-NEXT:    [[TMP23:%.*]] = extractelement <4 x i32> [[STRIDED_VEC]], i64 3
-; CHECK-NEXT:    store i32 [[TMP23]], ptr [[TMP19]], align 4, !alias.scope [[META15]]
+; CHECK-NEXT:    store i32 1, ptr [[TMP16]], align 4, !alias.scope [[META15]]
+; CHECK-NEXT:    store i32 1, ptr [[TMP17]], align 4, !alias.scope [[META15]]
+; CHECK-NEXT:    store i32 1, ptr [[TMP18]], align 4, !alias.scope [[META15]]
+; CHECK-NEXT:    store i32 1, ptr [[TMP19]], align 4, !alias.scope [[META15]]
 ; CHECK-NEXT:    [[INDEX_NEXT]] = add nuw i64 [[INDEX]], 4
 ; CHECK-NEXT:    [[TMP24:%.*]] = icmp eq i64 [[INDEX_NEXT]], 96
 ; CHECK-NEXT:    br i1 [[TMP24]], label %[[MIDDLE_BLOCK:.*]], label %[[VECTOR_BODY]], !llvm.loop [[LOOP17:![0-9]+]]

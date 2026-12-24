@@ -2997,6 +2997,227 @@ void VPlanTransforms::dropPoisonGeneratingRecipes(VPlan &Plan) {
   }
 }
 
+/// Return true if two checked write pointers belonging to the same dependence
+/// set with identical constant non-zero stride \p C cannot overlap across any
+/// vector-loop iterations. Both pointers are already registered in
+/// RuntimePointerChecking::Pointers, where LoopAccessAnalysis verified
+/// non-wrapping address evolution over the loop under \p PSE; therefore
+/// `P2(j) - P1(k) = (Start2 - Start1) + Step * (j - k)` is exact (no address
+/// wraparound), and checking `Rem >= Size1 && C - Rem >= Size2` proves
+/// `[P1(k), P1(k) + Size1)` and `[P2(j), P2(j) + Size2)` are disjoint for all
+/// vector lanes `j, k`.
+static bool areCheckedStridedWritesDisjointInVectorLoop(
+    const Value *P1, uint64_t Size1, const Value *P2, uint64_t Size2,
+    const Loop *L, PredicatedScalarEvolution &PSE) {
+  if (P1->getType() != P2->getType())
+    return false;
+  ScalarEvolution &SE = *PSE.getSE();
+  const auto *AR1 =
+      dyn_cast<SCEVAddRecExpr>(PSE.getSCEV(const_cast<Value *>(P1)));
+  const auto *AR2 =
+      dyn_cast<SCEVAddRecExpr>(PSE.getSCEV(const_cast<Value *>(P2)));
+  if (!AR1 || !AR2 || AR1->getLoop() != L || AR2->getLoop() != L ||
+      !AR1->isAffine() || !AR2->isAffine())
+    return false;
+  const auto *Step1 = dyn_cast<SCEVConstant>(AR1->getStepRecurrence(SE));
+  const auto *Step2 = dyn_cast<SCEVConstant>(AR2->getStepRecurrence(SE));
+  if (!Step1 || !Step2 || Step1->getAPInt() != Step2->getAPInt())
+    return false;
+  std::optional<int64_t> StepVal = Step1->getAPInt().trySExtValue();
+  if (!StepVal || *StepVal == 0 || *StepVal == std::numeric_limits<int64_t>::min())
+    return false;
+  uint64_t C = (*StepVal < 0) ? uint64_t(-*StepVal) : uint64_t(*StepVal);
+  if (Size1 == 0 || Size2 == 0 || Size1 >= C || Size2 >= C)
+    return false;
+
+  std::optional<APInt> Diff =
+      SE.computeConstantDifference(AR2->getStart(), AR1->getStart());
+  if (!Diff)
+    return false;
+  unsigned BW = std::max(Diff->getBitWidth(), 64u) + 1;
+  APInt D = Diff->sext(BW);
+  APInt Mod(BW, C);
+  APInt R = D.srem(Mod);
+  if (R.isNegative())
+    R += Mod;
+  uint64_t Rem = R.getZExtValue();
+  return Rem >= Size1 && (C - Rem) >= Size2;
+}
+
+void VPlanTransforms::forwardSameIterationStores(
+    VPlan &Plan, const LoopVectorizationLegality &Legal,
+    PredicatedScalarEvolution &PSE, const Loop &OrigLoop) {
+  const LoopAccessInfo *LAI = Legal.getLAI();
+  if (!LAI || !LAI->canVectorizeMemory())
+    return;
+
+  const RuntimePointerChecking *RtPtrCheck = LAI->getRuntimePointerChecking();
+  if (!RtPtrCheck)
+    return;
+
+  ScalarEvolution &SE = *PSE.getSE();
+  const DataLayout &DL = OrigLoop.getHeader()->getDataLayout();
+
+  // Map write PointerValue -> index in RtPtrCheck->Pointers and its checking
+  // group, plus the set of group pairs guarded by full-range non-overlap
+  // runtime checks (never DiffChecks).
+  DenseMap<const Value *, unsigned> WritePtrToIdx;
+  constexpr unsigned InvalidPtrIdx = std::numeric_limits<unsigned>::max();
+  for (unsigned I = 0, E = RtPtrCheck->Pointers.size(); I != E; ++I) {
+    const auto &PI = RtPtrCheck->Pointers[I];
+    if (!PI.IsWritePtr)
+      continue;
+    auto [It, Inserted] = WritePtrToIdx.try_emplace(
+        PI.PointerValue, PI.IsForked ? InvalidPtrIdx : I);
+    if (!Inserted || PI.IsForked)
+      It->second = InvalidPtrIdx;
+  }
+  if (WritePtrToIdx.empty())
+    return;
+
+  SmallVector<const RuntimeCheckingPtrGroup *, 16> PtrIdxToGroup(
+      RtPtrCheck->Pointers.size(), nullptr);
+  for (const RuntimeCheckingPtrGroup &CG : RtPtrCheck->CheckingGroups)
+    for (unsigned Idx : CG.Members)
+      if (Idx < PtrIdxToGroup.size())
+        PtrIdxToGroup[Idx] = &CG;
+
+  using GroupPair = std::pair<const RuntimeCheckingPtrGroup *,
+                              const RuntimeCheckingPtrGroup *>;
+  DenseSet<GroupPair> CheckedGroupPairs;
+  if (RtPtrCheck->Need && !RtPtrCheck->getDiffChecks()) {
+    for (const RuntimePointerCheck &Chk : RtPtrCheck->getChecks()) {
+      CheckedGroupPairs.insert({Chk.first, Chk.second});
+      CheckedGroupPairs.insert({Chk.second, Chk.first});
+    }
+  }
+
+  auto isNonZeroStridedCheckedWrite = [&](const Value *Ptr,
+                                          uint64_t AccessSize) -> bool {
+    auto It = WritePtrToIdx.find(Ptr);
+    if (It == WritePtrToIdx.end() || It->second == InvalidPtrIdx)
+      return false;
+    const auto *AR =
+        dyn_cast<SCEVAddRecExpr>(PSE.getSCEV(const_cast<Value *>(Ptr)));
+    if (!AR || AR->getLoop() != &OrigLoop || !AR->isAffine())
+      return false;
+    const auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+    if (!Step)
+      return false;
+    std::optional<int64_t> StepVal = Step->getAPInt().trySExtValue();
+    if (!StepVal || *StepVal == 0 ||
+        *StepVal == std::numeric_limits<int64_t>::min())
+      return false;
+    uint64_t AbsStep =
+        (*StepVal < 0) ? uint64_t(-*StepVal) : uint64_t(*StepVal);
+    return AbsStep >= AccessSize;
+  };
+
+  auto areWritesDisjointInVectorLoop = [&](const StoreInst *PrevSI,
+                                           uint64_t PrevSize,
+                                           const StoreInst *CurSI,
+                                           uint64_t CurSize) -> bool {
+    const Value *P1 = PrevSI->getPointerOperand();
+    const Value *P2 = CurSI->getPointerOperand();
+    auto It1 = WritePtrToIdx.find(P1);
+    auto It2 = WritePtrToIdx.find(P2);
+    if (It1 == WritePtrToIdx.end() || It2 == WritePtrToIdx.end() ||
+        It1->second == InvalidPtrIdx || It2->second == InvalidPtrIdx)
+      return false;
+
+    const auto &Info1 = RtPtrCheck->Pointers[It1->second];
+    const auto &Info2 = RtPtrCheck->Pointers[It2->second];
+    if (Info1.AliasSetId != Info2.AliasSetId)
+      return true;
+    if (Info1.DependencySetId != Info2.DependencySetId) {
+      const RuntimeCheckingPtrGroup *G1 = PtrIdxToGroup[It1->second];
+      const RuntimeCheckingPtrGroup *G2 = PtrIdxToGroup[It2->second];
+      return G1 && G2 && CheckedGroupPairs.contains({G1, G2});
+    }
+    return areCheckedStridedWritesDisjointInVectorLoop(P1, PrevSize, P2,
+                                                       CurSize, &OrigLoop, PSE);
+  };
+
+  VPBasicBlock *HeaderVPBB = Plan.getVectorLoopRegion()->getEntryBasicBlock();
+  for (VPBasicBlock *VPBB :
+       VPBlockUtils::blocksOnly<VPBasicBlock>(vp_depth_first_shallow(HeaderVPBB))) {
+    struct LiveStoreEntry {
+      StoreInst *SI;
+      uint64_t Size;
+      VPValue *StoredVal;
+    };
+    SmallDenseMap<VPValue *, LiveStoreEntry, 8> LiveStores;
+
+    for (VPRecipeBase &R : make_early_inc_range(*VPBB)) {
+      auto *VPI = dyn_cast<VPInstruction>(&R);
+      if (!VPI) {
+        if (R.mayWriteToMemory())
+          LiveStores.clear();
+        continue;
+      }
+
+      if (VPI->getOpcode() == Instruction::Store) {
+        auto *SI = dyn_cast_or_null<StoreInst>(VPI->getUnderlyingValue());
+        if (!SI || !SI->isSimple() || VPI->getNumOperands() != 2 ||
+            Legal.blockNeedsPredication(SI->getParent()) ||
+            Legal.isMaskRequired(SI, /*TailFolded=*/false)) {
+          LiveStores.clear();
+          continue;
+        }
+        TypeSize TS = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+        if (TS.isScalable()) {
+          LiveStores.clear();
+          continue;
+        }
+        uint64_t CurSize = TS.getFixedValue();
+        VPValue *CurVal = VPI->getOperand(0);
+        VPValue *CurAddr = VPI->getOperand(1);
+
+        SmallVector<VPValue *, 4> ToErase;
+        for (const auto &[PrevAddr, Entry] : LiveStores) {
+          if (PrevAddr == CurAddr &&
+              Entry.SI->getPointerOperand() == SI->getPointerOperand()) {
+            ToErase.push_back(PrevAddr);
+            continue;
+          }
+          if (!areWritesDisjointInVectorLoop(Entry.SI, Entry.Size, SI, CurSize))
+            ToErase.push_back(PrevAddr);
+        }
+        for (VPValue *K : ToErase)
+          LiveStores.erase(K);
+
+        if (LiveStores.size() < 32 &&
+            isNonZeroStridedCheckedWrite(SI->getPointerOperand(), CurSize))
+          LiveStores[CurAddr] = {SI, CurSize, CurVal};
+        continue;
+      }
+
+      if (VPI->getOpcode() == Instruction::Load) {
+        auto *LI = dyn_cast_or_null<LoadInst>(VPI->getUnderlyingValue());
+        if (!LI || !LI->isSimple() || VPI->getNumOperands() != 1 ||
+            Legal.blockNeedsPredication(LI->getParent()) ||
+            Legal.isMaskRequired(LI, /*TailFolded=*/false))
+          continue;
+        VPValue *LoadAddr = VPI->getOperand(0);
+        auto It = LiveStores.find(LoadAddr);
+        if (It != LiveStores.end()) {
+          StoreInst *PrevSI = It->second.SI;
+          if (PrevSI->getParent() == LI->getParent() &&
+              PrevSI->getPointerOperand() == LI->getPointerOperand() &&
+              PrevSI->getValueOperand()->getType() == LI->getType()) {
+            VPI->replaceAllUsesWith(It->second.StoredVal);
+            VPI->eraseFromParent();
+          }
+        }
+        continue;
+      }
+
+      if (VPI->mayWriteToMemory())
+        LiveStores.clear();
+    }
+  }
+}
+
 void VPlanTransforms::createInterleaveGroups(
     VPlan &Plan,
     const SmallPtrSetImpl<const InterleaveGroup<Instruction> *>

@@ -6383,6 +6383,10 @@ LoopVectorizationPlanner::tryToBuildVPlan(VPlanPtr Plan, VFRange &Range,
 
   VPCostContext CostCtx(*TLI, *Plan, PlanCM, Config);
 
+  if (Range.Start.isVector() && Style == TailFoldingStyle::None)
+    RUN_VPLAN_PASS(VPlanTransforms::forwardSameIterationStores, *Plan, *Legal,
+                   PSE, *OrigLoop);
+
   RUN_VPLAN_PASS(VPlanTransforms::makeMemOpWideningDecisions, *Plan, Range,
                  RecipeBuilder, CostCtx);
 
