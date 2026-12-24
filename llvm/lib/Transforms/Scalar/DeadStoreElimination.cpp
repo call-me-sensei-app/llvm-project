@@ -110,9 +110,13 @@ STATISTIC(NumGetDomMemoryDefPassed,
           "Number of times a valid candidate is returned from getDomMemoryDef");
 STATISTIC(NumDomMemDefChecks,
           "Number iterations check for reads in getDomMemoryDef");
+STATISTIC(NumSunkColdAllocaStores,
+          "Number of alloca stores sunk into a single-predecessor successor");
 
 DEBUG_COUNTER(MemorySSACounter, "dse-memoryssa",
               "Controls which MemoryDefs are eliminated.");
+DEBUG_COUNTER(ColdAllocaSinkCounter, "dse-cold-alloca-sink",
+              "Controls which cold alloca stores are sunk.");
 
 //===----------------------------------------------------------------------===//
 // Helper functions
@@ -2759,6 +2763,363 @@ bool DSEState::eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper) {
   return MadeChange;
 }
 
+static bool isAllocaDeadAlongPath(BasicBlock *StartBB, BasicBlock *StopBB,
+                                  const AllocaInst *AI, BatchAAResults &AA,
+                                  unsigned MaxBlocks = 16) {
+  if (StartBB == StopBB)
+    return false;
+  MemoryLocation LocAI = MemoryLocation::getBeforeOrAfter(AI);
+  SmallVector<BasicBlock *, 8> Worklist;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  Worklist.push_back(StartBB);
+  Visited.insert(StartBB);
+
+  while (!Worklist.empty()) {
+    BasicBlock *Cur = Worklist.pop_back_val();
+    bool Killed = false;
+    for (Instruction &I : *Cur) {
+      if (isa<PseudoProbeInst>(&I))
+        continue;
+      if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+        if (II->getIntrinsicID() == Intrinsic::lifetime_end) {
+          if (II->getArgOperand(0)->stripPointerCasts() == AI) {
+            Killed = true;
+            break;
+          }
+          continue;
+        }
+        if (II->getIntrinsicID() == Intrinsic::lifetime_start)
+          continue;
+      }
+      if (isa<ReturnInst>(&I) || isa<UnreachableInst>(&I) ||
+          isa<ResumeInst>(&I)) {
+        Killed = true;
+        break;
+      }
+      if (auto *CRI = dyn_cast<CleanupReturnInst>(&I)) {
+        if (!CRI->hasUnwindDest()) {
+          Killed = true;
+          break;
+        }
+      }
+      if (isa<FenceInst>(&I) || isa<AnyCoroSuspendInst>(&I) ||
+          isa<AnyCoroEndInst>(&I))
+        return false;
+      if (I.mayReadFromMemory() && isRefSet(AA.getModRefInfo(&I, LocAI)))
+        return false;
+    }
+    if (Killed)
+      continue;
+
+    Instruction *Term = Cur->getTerminator();
+    if (!Term || succ_empty(Cur))
+      return false;
+    for (BasicBlock *Succ : successors(Cur)) {
+      if (Succ == StopBB)
+        return false;
+      if (Visited.insert(Succ).second) {
+        if (Visited.size() > MaxBlocks)
+          return false;
+        Worklist.push_back(Succ);
+      }
+    }
+  }
+  return true;
+}
+
+static const AllocaInst *getDirectAllocaBase(const Value *Ptr) {
+  unsigned Depth = 0;
+  while (Depth++ < 16) {
+    if (const auto *AI = dyn_cast<AllocaInst>(Ptr))
+      return AI;
+    if (const auto *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
+      Ptr = GEP->getPointerOperand();
+      continue;
+    }
+    if (const auto *BC = dyn_cast<BitCastInst>(Ptr)) {
+      Ptr = BC->getOperand(0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+bool llvm::hasColdAllocaStoreSinkCandidate(const Function &F) {
+  if (F.isPresplitCoroutine())
+    return false;
+  for (const BasicBlock &BB : F) {
+    const auto *BI = dyn_cast<CondBrInst>(BB.getTerminator());
+    if (!BI)
+      continue;
+    const BasicBlock *S0 = BI->getSuccessor(0);
+    const BasicBlock *S1 = BI->getSuccessor(1);
+    if (S0 == S1)
+      continue;
+    bool Can0 =
+        (S0 != &BB) && !S0->isEHPad() && (S0->getSinglePredecessor() == &BB);
+    bool Can1 =
+        (S1 != &BB) && !S1->isEHPad() && (S1->getSinglePredecessor() == &BB);
+    if (!Can0 && !Can1)
+      continue;
+    for (const Instruction &I : BB) {
+      if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (SI->isSimple() && getDirectAllocaBase(SI->getPointerOperand()))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Sink simple stores to local allocas out of a block ending in a conditional
+/// branch into a single-predecessor successor when the alloca is only read or
+/// escaped within blocks dominated by that successor (e.g. cold slow-path
+/// lambda captures in std::vector::push_back/emplace_back).
+bool llvm::sinkColdAllocaStores(Function &F, AAResults &AA, MemorySSA *MSSA,
+                                DominatorTree &DT) {
+  if (F.isPresplitCoroutine())
+    return false;
+
+  bool MadeChange = false;
+  std::optional<MemorySSAUpdater> Updater;
+  BatchAAResults BatchAA(AA);
+
+  for (BasicBlock &BB : F) {
+    auto *BI = dyn_cast<CondBrInst>(BB.getTerminator());
+    if (!BI || !DT.isReachableFromEntry(&BB))
+      continue;
+
+    BasicBlock *S0 = BI->getSuccessor(0);
+    BasicBlock *S1 = BI->getSuccessor(1);
+    if (S0 == S1)
+      continue;
+
+    bool CanSink0 =
+        (S0 != &BB) && !S0->isEHPad() && (S0->getSinglePredecessor() == &BB);
+    bool CanSink1 =
+        (S1 != &BB) && !S1->isEHPad() && (S1->getSinglePredecessor() == &BB);
+    if (!CanSink0 && !CanSink1)
+      continue;
+
+    // Walk BB backwards from right before the branch terminator so cascading
+    // stores (e.g. lambda capture stores -> captured-value stores) sink in a
+    // single pass while preserving exact store order at TargetSucc entry.
+    // Use a forward iterator predecremented before moving so moving I out of
+    // BB never invalidates the iterator.
+    BasicBlock::iterator It = BI->getIterator();
+    if (It == BB.begin())
+      continue;
+    --It;
+
+    constexpr unsigned MaxScanInsts = 64;
+    constexpr unsigned MaxAllocaUses = 128;
+    SmallVector<Instruction *, 8> InterveningMemInsts;
+    SmallDenseMap<const AllocaInst *, bool, 8> DeadAlongOther0;
+    SmallDenseMap<const AllocaInst *, bool, 8> DeadAlongOther1;
+    unsigned ScannedInsts = 0;
+    bool ProcessedBegin = false;
+    do {
+      if (++ScannedInsts > MaxScanInsts)
+        break;
+      Instruction *I = &*It;
+      ProcessedBegin = (It == BB.begin());
+      if (!ProcessedBegin)
+        --It;
+
+      if (isa<PseudoProbeInst>(I))
+        continue;
+
+      if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+        if (II->isLifetimeStartOrEnd()) {
+          InterveningMemInsts.push_back(I);
+          continue;
+        }
+        if (II->getIntrinsicID() == Intrinsic::assume)
+          continue;
+      }
+
+      // Stop scanning across arbitrary calls, fences, atomics, volatiles, or
+      // throwing instructions so we never reorder across side effects or force
+      // callee-saved spills across calls.
+      if (isa<CallBase>(I) || isa<FenceInst>(I) || I->isAtomic() ||
+          I->mayThrow() || !I->willReturn())
+        break;
+
+      auto *SI = dyn_cast<StoreInst>(I);
+      if (!SI) {
+        if (auto *LI = dyn_cast<LoadInst>(I)) {
+          if (LI->isVolatile())
+            break;
+          InterveningMemInsts.push_back(I);
+        } else if (I->mayReadOrWriteMemory()) {
+          break;
+        }
+        continue;
+      }
+
+      if (!SI->isSimple())
+        break;
+
+      const AllocaInst *AI = getDirectAllocaBase(SI->getPointerOperand());
+      if (!AI || AI->isUsedWithInAlloca() || AI->isSwiftError() ||
+          !DT.dominates(AI, SI)) {
+        InterveningMemInsts.push_back(SI);
+        continue;
+      }
+
+      // Check that no instruction remaining in BB after SI reads, writes, or
+      // changes the lifetime of AI.
+      MemoryLocation LocAI = MemoryLocation::getBeforeOrAfter(AI);
+      bool BlockedByIntervening = false;
+      for (Instruction *AfterI : InterveningMemInsts) {
+        if (auto *II = dyn_cast<IntrinsicInst>(AfterI)) {
+          if (II->isLifetimeStartOrEnd()) {
+            const Value *UO = getUnderlyingObject(II->getArgOperand(0));
+            if (UO == AI || !isa<AllocaInst>(UO)) {
+              BlockedByIntervening = true;
+              break;
+            }
+            continue;
+          }
+        }
+        if (!isNoModRef(BatchAA.getModRefInfo(AfterI, LocAI))) {
+          BlockedByIntervening = true;
+          break;
+        }
+      }
+      if (BlockedByIntervening) {
+        InterveningMemInsts.push_back(SI);
+        continue;
+      }
+
+      // Inspect all transitive uses of AI. Every read/escape use must be
+      // dominated by a single valid successor TargetSucc.
+      SmallVector<const Value *, 16> Worklist;
+      SmallPtrSet<const Value *, 16> Visited;
+      Worklist.push_back(AI);
+      Visited.insert(AI);
+
+      BasicBlock *CandidateSucc = nullptr;
+      bool HasUseInTarget = false;
+      bool SafeToSink = true;
+      unsigned VisitedUses = 0;
+
+      auto recordTargetUse = [&](BasicBlock *UseBB) -> bool {
+        if (CanSink0 && DT.dominates(S0, UseBB)) {
+          if (CandidateSucc && CandidateSucc != S0)
+            return false;
+          CandidateSucc = S0;
+          HasUseInTarget = true;
+          return true;
+        }
+        if (CanSink1 && DT.dominates(S1, UseBB)) {
+          if (CandidateSucc && CandidateSucc != S1)
+            return false;
+          CandidateSucc = S1;
+          HasUseInTarget = true;
+          return true;
+        }
+        return false;
+      };
+
+      while (!Worklist.empty() && SafeToSink) {
+        const Value *Cur = Worklist.pop_back_val();
+        for (const Use &U : Cur->uses()) {
+          if (++VisitedUses > MaxAllocaUses) {
+            SafeToSink = false;
+            break;
+          }
+          auto *UI = dyn_cast<Instruction>(U.getUser());
+          if (!UI) {
+            SafeToSink = false;
+            break;
+          }
+          if (!DT.isReachableFromEntry(UI->getParent()))
+            continue;
+          if (isa<PseudoProbeInst>(UI))
+            continue;
+          if (auto *II = dyn_cast<IntrinsicInst>(UI)) {
+            if (II->isLifetimeStartOrEnd())
+              continue;
+          }
+          if (isa<GetElementPtrInst>(UI) || isa<BitCastInst>(UI)) {
+            if (Visited.size() >= 64) {
+              SafeToSink = false;
+              break;
+            }
+            if (Visited.insert(UI).second)
+              Worklist.push_back(UI);
+            continue;
+          }
+          if (auto *OtherSI = dyn_cast<StoreInst>(UI)) {
+            if (!OtherSI->isSimple()) {
+              SafeToSink = false;
+              break;
+            }
+            if (U.getOperandNo() == StoreInst::getPointerOperandIndex()) {
+              // Store writing into AI itself (not escaping AI's address).
+              // Any store in BB after SI was already blocked above.
+              continue;
+            }
+            // Storing the address of AI into memory: AI escapes here.
+            if (!recordTargetUse(OtherSI->getParent())) {
+              SafeToSink = false;
+              break;
+            }
+            continue;
+          }
+
+          if (!recordTargetUse(UI->getParent())) {
+            SafeToSink = false;
+            break;
+          }
+
+          if (auto *LI = dyn_cast<LoadInst>(UI)) {
+            if (!LI->isSimple()) {
+              SafeToSink = false;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!SafeToSink || !CandidateSucc || !HasUseInTarget) {
+        InterveningMemInsts.push_back(SI);
+        continue;
+      }
+
+      // Ensure SI is provably dead along EVERY path starting from OtherSucc
+      // (hits lifetime.end(AI) or function exit before any may-read of AI and
+      // before revisiting BB). This guarantees soundness both for loop-carried
+      // array stores and for escaped allocas across loop iterations.
+      BasicBlock *OtherSucc = (CandidateSucc == S0) ? S1 : S0;
+      auto &DeadCache = (CandidateSucc == S0) ? DeadAlongOther0 : DeadAlongOther1;
+      auto [CacheIt, Inserted] = DeadCache.try_emplace(AI, false);
+      if (Inserted)
+        CacheIt->second = isAllocaDeadAlongPath(OtherSucc, &BB, AI, BatchAA);
+      if (!CacheIt->second || !DebugCounter::shouldExecute(ColdAllocaSinkCounter)) {
+        InterveningMemInsts.push_back(SI);
+        continue;
+      }
+
+      SI->moveBefore(CandidateSucc->getFirstInsertionPt());
+      if (MSSA) {
+        if (auto *MA = MSSA->getMemoryAccess(SI)) {
+          if (!Updater)
+            Updater.emplace(MSSA);
+          Updater->moveToPlace(cast<MemoryUseOrDef>(MA), CandidateSucc,
+                               MemorySSA::Beginning);
+        }
+      }
+      ++NumSunkColdAllocaStores;
+      MadeChange = true;
+    } while (!ProcessedBegin);
+  }
+
+  return MadeChange;
+}
+
 static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
                                 DominatorTree &DT, PostDominatorTree &PDT,
                                 const TargetLibraryInfo &TLI,
@@ -2791,6 +3152,8 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
     Instruction *DeadInst = State.ToRemove.pop_back_val();
     DeadInst->eraseFromParent();
   }
+
+  MadeChange |= sinkColdAllocaStores(F, AA, &MSSA, DT);
 
   return MadeChange;
 }

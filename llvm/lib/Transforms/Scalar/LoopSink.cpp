@@ -44,6 +44,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/BranchProbability.h"
 #include "llvm/Transforms/Scalar.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 using namespace llvm;
@@ -352,15 +353,46 @@ static bool sinkLoopInvariantInstructions(Loop &L,
 }
 
 PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
+  bool Changed = false;
+
+  // Sink single-predecessor alloca stores that became exposed after
+  // LowerConstantIntrinsicsPass + SimplifyCFG (e.g. libc++ std::vector
+  // push_back/emplace_back slow-path lambda captures). This runs before the
+  // F.hasProfileData() early exit because the sink is always strictly
+  // beneficial (moves stores out of the predecessor into the sole successor
+  // that uses the alloca, never duplicating or speculating work) without
+  // requiring PGO profiles or modifying pass-pipeline structure.
+  if (hasColdAllocaStoreSinkCandidate(F)) {
+    AAResults &AA = FAM.getResult<AAManager>(F);
+    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+    auto *MSSARes = FAM.getCachedResult<MemorySSAAnalysis>(F);
+    MemorySSA *MSSA = MSSARes ? &MSSARes->getMSSA() : nullptr;
+    Changed |= sinkColdAllocaStores(F, AA, MSSA, DT);
+    if (Changed && MSSA && VerifyMemorySSA)
+      MSSA->verifyMemorySSA();
+  }
+
   // Enable LoopSink only when runtime profile is available.
   // With static profile, the sinking decision may be sub-optimal.
-  if (!F.hasProfileData())
-    return PreservedAnalyses::all();
+  if (!F.hasProfileData()) {
+    if (!Changed)
+      return PreservedAnalyses::all();
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    PA.preserve<MemorySSAAnalysis>();
+    return PA;
+  }
 
   LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
   // Nothing to do if there are no loops.
-  if (LI.empty())
-    return PreservedAnalyses::all();
+  if (LI.empty()) {
+    if (!Changed)
+      return PreservedAnalyses::all();
+    PreservedAnalyses PA;
+    PA.preserveSet<CFGAnalyses>();
+    PA.preserve<MemorySSAAnalysis>();
+    return PA;
+  }
 
   AAResults &AA = FAM.getResult<AAManager>(F);
   DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
@@ -374,7 +406,6 @@ PreservedAnalyses LoopSinkPass::run(Function &F, FunctionAnalysisManager &FAM) {
   // consistent with sinking algorithms which generally work bottom-up.
   SmallVector<Loop *, 4> PreorderLoops = LI.getLoopsInPreorder();
 
-  bool Changed = false;
   do {
     Loop &L = *PreorderLoops.pop_back_val();
 
