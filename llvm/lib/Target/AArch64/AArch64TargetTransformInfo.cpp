@@ -6350,9 +6350,55 @@ InstructionCost AArch64TTIImpl::getInterleavedMemoryOpCost(
     }
   }
 
+  // Full, unmasked fixed-width interleaved store groups with Factor > 4 that
+  // are a multiple of VF (VF == 2 or VF == 4) and fit 128-bit NEON vector
+  // registers are lowered directly in VPlan as (Factor / VF) independent
+  // VF x VF transposes followed by VF aligned SubVecTy stores.
+  if (Opcode == Instruction::Store && !VecTy->isScalableTy() &&
+      Indices.size() == Factor) {
+    ElementCount EC = VecVTy->getElementCount();
+    if (EC.isKnownMultipleOf(Factor)) {
+      unsigned VF = EC.getFixedValue() / Factor;
+      Type *ElemTy = VecVTy->getElementType();
+      if (preferTransposedInterleavedStore(Factor, ElementCount::getFixed(VF),
+                                           ElemTy)) {
+        auto *SubVecTy = FixedVectorType::get(ElemTy, VF);
+        unsigned NumChunks = Factor / VF;
+        unsigned ShufflesPerChunk = VF * Log2_32(VF);
+        InstructionCost StoreCost = getMemoryOpCost(
+            Instruction::Store, SubVecTy, Alignment, AddressSpace, CostKind);
+        if (StoreCost.isValid())
+          return NumChunks * (ShufflesPerChunk + VF * StoreCost);
+      }
+    }
+  }
+
   return BaseT::getInterleavedMemoryOpCost(Opcode, VecTy, Factor, Indices,
                                            Alignment, AddressSpace, CostKind,
                                            UseMaskForCond, UseMaskForGaps);
+}
+
+bool AArch64TTIImpl::preferTransposedInterleavedStore(unsigned Factor,
+                                                      ElementCount VF,
+                                                      Type *ElemTy) const {
+  if (VF.isScalable() || Factor <= TLI->getMaxSupportedInterleaveFactor())
+    return false;
+  unsigned FixedVF = VF.getFixedValue();
+  if ((FixedVF != 2 && FixedVF != 4) || (Factor % FixedVF != 0))
+    return false;
+  if (!VectorType::isValidElementType(ElemTy))
+    return false;
+  TypeSize ElemAllocSize = DL.getTypeAllocSize(ElemTy);
+  if (ElemAllocSize.isScalable() ||
+      ElemAllocSize != DL.getTypeStoreSize(ElemTy))
+    return false;
+  uint64_t ElemBytes = ElemAllocSize.getFixedValue();
+  if ((ElemBytes != 4 && ElemBytes != 8) || FixedVF * ElemBytes != 16 ||
+      DL.getTypeSizeInBits(ElemTy) != ElemBytes * 8)
+    return false;
+  auto *WideVecTy = FixedVectorType::get(ElemTy, FixedVF * Factor);
+  auto LT = getTypeLegalizationCost(WideVecTy);
+  return !TLI->useSVEForFixedLengthVectorVT(LT.second);
 }
 
 InstructionCost

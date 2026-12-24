@@ -673,8 +673,12 @@ public:
   /// Analyze the interleaved accesses and collect them in interleave
   /// groups. Substitute symbolic strides using \p Strides.
   /// Consider also predicated loads/stores in the analysis if
-  /// \p EnableMaskedInterleavedGroup is true.
-  LLVM_ABI void analyzeInterleaving(bool EnableMaskedInterleavedGroup);
+  /// \p EnableMaskedInterleavedGroup is true, and allow extended-factor
+  /// (up to 16) full simple store groups when
+  /// \p EnableExtendedStoreInterleaving is true.
+  LLVM_ABI void
+  analyzeInterleaving(bool EnableMaskedInterleavedGroup,
+                      bool EnableExtendedStoreInterleaving = false);
 
   /// Invalidate groups, e.g., in case all blocks in loop will be predicated
   /// contrary to original assumption. Although we currently prevent group
@@ -747,6 +751,10 @@ private:
   /// out-of-bounds by executing at least one scalar epilogue iteration.
   bool RequiresScalarEpilogue = false;
 
+  /// True when the target enables extended-factor (up to 16) full simple store
+  /// groups that lower as chunked vector transposes.
+  bool EnableExtendedStoreInterleaving = false;
+
   /// Holds the relationships between the members and the interleave group.
   DenseMap<Instruction *, InterleaveGroup<Instruction> *> InterleaveGroupMap;
 
@@ -817,7 +825,12 @@ private:
       SmallVectorImpl<const SCEVPredicate *> *Predicates);
 
   /// Returns true if \p Stride is allowed in an interleaved group.
-  LLVM_ABI bool isStrided(int Stride) const;
+  LLVM_ABI bool isStrided(int64_t Stride) const;
+
+  /// Returns true if \p Stride is allowed for instruction \p I in an
+  /// interleaved group, including extended-factor (up to 16) full simple store
+  /// groups lowered as chunked vector transposes.
+  LLVM_ABI bool isAllowedStride(int64_t Stride, Instruction *I) const;
 
   /// Returns true if \p BB is a predicated block.
   bool isPredicated(BasicBlock *BB) const {
@@ -863,8 +876,10 @@ private:
     if (!Src->mayWriteToMemory())
       return true;
 
-    // At least one of the accesses must be strided.
-    if (!isStrided(SrcDes.Stride) && !isStrided(SinkDes.Stride))
+    // At least one of the accesses must be strided (including extended store
+    // strides that can form interleaved store groups).
+    if (!isAllowedStride(SrcDes.Stride, Src) &&
+        !isAllowedStride(SinkDes.Stride, Sink))
       return true;
 
     // If dependence information is not available from LoopAccessInfo,

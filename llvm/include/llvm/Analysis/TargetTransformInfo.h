@@ -993,6 +993,14 @@ public:
                                              Align Alignment,
                                              unsigned AddrSpace) const;
 
+  /// Return true if the target prefers lowering full, unmasked fixed-width
+  /// interleaved store groups of \p Factor elements of type \p ElemTy at \p VF
+  /// directly in VPlan as chunked VF x VF transposes followed by VF-wide
+  /// vector stores.
+  LLVM_ABI bool preferTransposedInterleavedStore(unsigned Factor,
+                                                 ElementCount VF,
+                                                 Type *ElemTy) const;
+
   // Return true if the target supports masked vector histograms.
   LLVM_ABI bool isLegalMaskedVectorHistogram(Type *AddrType,
                                              Type *DataType) const;

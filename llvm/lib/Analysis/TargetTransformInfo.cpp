@@ -568,6 +568,11 @@ bool TargetTransformInfo::isLegalInterleavedAccessType(
                                                AddrSpace);
 }
 
+bool TargetTransformInfo::preferTransposedInterleavedStore(
+    unsigned Factor, ElementCount VF, Type *ElemTy) const {
+  return TTIImpl->preferTransposedInterleavedStore(Factor, VF, ElemTy);
+}
+
 bool TargetTransformInfo::isLegalMaskedVectorHistogram(Type *AddrType,
                                                        Type *DataType) const {
   return TTIImpl->isLegalMaskedVectorHistogram(AddrType, DataType);

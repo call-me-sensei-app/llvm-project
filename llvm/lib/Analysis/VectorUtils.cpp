@@ -1229,9 +1229,46 @@ InterleavedAccessInfo::InterleavedAccessInfo(PredicatedScalarEvolution &PSE,
     : Opts(getAnalysisOptions(*L)), PSE(PSE), TheLoop(L), DT(DT), LI(LI),
       LAI(LAI), OptForSize(OptForSize) {}
 
-bool InterleavedAccessInfo::isStrided(int Stride) const {
-  unsigned Factor = std::abs(Stride);
+bool InterleavedAccessInfo::isStrided(int64_t Stride) const {
+  if (!isInt<32>(Stride) || Stride == std::numeric_limits<int32_t>::min())
+    return false;
+  uint64_t Factor = static_cast<uint64_t>(std::abs(Stride));
   return Factor >= 2 && Factor <= Opts.max_interleave_group_factor;
+}
+
+bool InterleavedAccessInfo::isAllowedStride(int64_t Stride,
+                                            Instruction *I) const {
+  if (isStrided(Stride))
+    return true;
+  // Allow full, unpredicated simple store groups with factor up to 16
+  // (multiples of 4, e.g. 4x4 matrices / 12- or 16-element structs) when
+  // opted in by the target and max_interleave_group_factor is at least its
+  // default (8). Incomplete groups above Opts.max_interleave_group_factor are
+  // released before committing SCEV predicates.
+  if (!EnableExtendedStoreInterleaving ||
+      Opts.max_interleave_group_factor < 8 || !isInt<32>(Stride) ||
+      Stride == std::numeric_limits<int32_t>::min())
+    return false;
+  const auto *SI = dyn_cast<StoreInst>(I);
+  if (!SI || !SI->isSimple())
+    return false;
+  uint64_t Factor = static_cast<uint64_t>(std::abs(Stride));
+  if (Factor <= Opts.max_interleave_group_factor || Factor > 16 ||
+      (Factor % 4 != 0))
+    return false;
+  const DataLayout &DL = SI->getDataLayout();
+  Type *ValTy = SI->getValueOperand()->getType();
+  if (!VectorType::isValidElementType(ValTy) || hasIrregularType(ValTy, DL))
+    return false;
+  TypeSize ElemSize = DL.getTypeAllocSize(ValTy);
+  if (ElemSize.isScalable() || ElemSize != DL.getTypeStoreSize(ValTy))
+    return false;
+  uint64_t ElemBytes = ElemSize.getFixedValue();
+  // Restrict extended factors to 4- and 8-byte elements that lower cleanly as
+  // 128-bit 4x4 or 2x2 vector transposes in VPlan.
+  if (ElemBytes != 4 && ElemBytes != 8)
+    return false;
+  return !isPredicated(I->getParent());
 }
 
 void InterleavedAccessInfo::collectConstStrideAccesses(
@@ -1322,7 +1359,9 @@ void InterleavedAccessInfo::collectConstStrideAccesses(
 // with other accesses that may precede it in program order. Note that a
 // bottom-up order does not imply that WAW dependences should not be checked.
 void InterleavedAccessInfo::analyzeInterleaving(
-                                 bool EnablePredicatedInterleavedMemAccesses) {
+    bool EnablePredicatedInterleavedMemAccesses,
+    bool EnableExtendedStoreInterleaving) {
+  this->EnableExtendedStoreInterleaving = EnableExtendedStoreInterleaving;
   LLVM_DEBUG(dbgs() << "LV: Analyzing interleaved accesses...\n");
   const auto &Strides = LAI->getSymbolicStrides();
 
@@ -1366,7 +1405,7 @@ void InterleavedAccessInfo::analyzeInterleaving(
     // create a group for B, we continue with the bottom-up algorithm to ensure
     // we don't break any of B's dependences.
     InterleaveGroup<Instruction> *GroupB = nullptr;
-    if (isStrided(DesB.Stride) &&
+    if (isAllowedStride(DesB.Stride, B) &&
         (!isPredicated(B->getParent()) || EnablePredicatedInterleavedMemAccesses)) {
       GroupB = getInterleaveGroup(B);
       if (!GroupB) {
@@ -1463,7 +1502,7 @@ void InterleavedAccessInfo::analyzeInterleaving(
 
       // At this point, we've checked for illegal code motion. If either A or B
       // isn't strided, there's nothing left to do.
-      if (!isStrided(DesA.Stride) || !isStrided(DesB.Stride))
+      if (!isAllowedStride(DesA.Stride, A) || !isAllowedStride(DesB.Stride, B))
         continue;
 
       // Ignore A if it's already in a group or isn't the same kind of memory
@@ -1527,6 +1566,20 @@ void InterleavedAccessInfo::analyzeInterleaving(
       }
     } // Iteration over A accesses.
   }   // Iteration over B accesses.
+
+  // Release any extended-factor (> max_interleave_group_factor) store groups
+  // that are not full, before committing SCEV predicates.
+  StoreGroups.remove_if([&](InterleaveGroup<Instruction> *Group) {
+    if (Group->getFactor() <= Opts.max_interleave_group_factor)
+      return false;
+    if (!Group->isFull()) {
+      LLVM_DEBUG(dbgs() << "LV: Invalidate extended-factor store group due to "
+                           "gaps.\n");
+      releaseGroup(Group);
+      return true;
+    }
+    return false;
+  });
 
   // Commit the collected predicates to PSE if any candidate group was formed.
   if (!LoadGroups.empty() || !StoreGroups.empty())

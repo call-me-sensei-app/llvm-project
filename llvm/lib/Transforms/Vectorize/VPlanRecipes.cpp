@@ -5057,6 +5057,84 @@ void VPInterleaveRecipe::execute(VPTransformState &State) {
     StoredVecs.push_back(StoredVec);
   }
 
+  // When requested by TTI, lower full, unmasked fixed-width interleaved store
+  // groups directly as (Factor / VF) independent VF x VF vector transposes
+  // followed by VF aligned SubVT stores. This avoids creating huge
+  // <VF * Factor x T> vectors/shuffles (e.g. stride-16 4x4 matrix stores) when
+  // the target lacks native stN instructions for InterleaveFactor.
+  TypeSize ElemAllocSize = DL.getTypeAllocSize(ScalarTy);
+  if (!State.VF.isScalable() && !BlockInMask && !MaskForGaps &&
+      Group->isFull() && State.TTI &&
+      State.TTI->preferTransposedInterleavedStore(InterleaveFactor, State.VF,
+                                                  ScalarTy) &&
+      !ElemAllocSize.isScalable() &&
+      ElemAllocSize == DL.getTypeStoreSize(ScalarTy) &&
+      DL.getTypeSizeInBits(ScalarTy) == ElemAllocSize.getFixedValue() * 8) {
+    unsigned VF = State.VF.getFixedValue();
+    uint64_t ElemBytes = ElemAllocSize.getFixedValue();
+    if ((VF == 2 || VF == 4) && (InterleaveFactor % VF == 0)) {
+      Type *IdxTy = DL.getIndexType(ResAddr->getType());
+      unsigned NumChunks = InterleaveFactor / VF;
+
+      auto EmitSubStore = [&](Value *RowVec, unsigned Lane, unsigned ChunkBase,
+                              Align ChunkAlign) {
+        uint64_t ByteOff =
+            (uint64_t(Lane) * InterleaveFactor + ChunkBase) * ElemBytes;
+        Value *StorePtr = ResAddr;
+        if (ByteOff != 0)
+          StorePtr = State.Builder.CreatePtrAdd(
+              ResAddr, ConstantInt::get(IdxTy, ByteOff));
+        Instruction *SubStore =
+            State.Builder.CreateAlignedStore(RowVec, StorePtr, ChunkAlign);
+        applyMetadata(*SubStore);
+        propagateMetadataForVectorization(SubStore, GroupMembers);
+      };
+
+      for (unsigned C = 0; C < NumChunks; ++C) {
+        unsigned ChunkBase = C * VF;
+        // Every lane executes Group->getMember(ChunkBase) unconditionally in
+        // this full, unmasked group, so its alignment holds for every lane.
+        Align ChunkAlign = getLoadStoreAlignment(Group->getMember(ChunkBase));
+        if (VF == 4) {
+          Value *V0 = StoredVecs[ChunkBase + 0];
+          Value *V1 = StoredVecs[ChunkBase + 1];
+          Value *V2 = StoredVecs[ChunkBase + 2];
+          Value *V3 = StoredVecs[ChunkBase + 3];
+          Value *T0 = State.Builder.CreateShuffleVector(V0, V1, {0, 4, 1, 5},
+                                                        "trn.lo01");
+          Value *T1 = State.Builder.CreateShuffleVector(V0, V1, {2, 6, 3, 7},
+                                                        "trn.hi01");
+          Value *T2 = State.Builder.CreateShuffleVector(V2, V3, {0, 4, 1, 5},
+                                                        "trn.lo23");
+          Value *T3 = State.Builder.CreateShuffleVector(V2, V3, {2, 6, 3, 7},
+                                                        "trn.hi23");
+          Value *R0 = State.Builder.CreateShuffleVector(T0, T2, {0, 1, 4, 5},
+                                                        "trn.row0");
+          Value *R1 = State.Builder.CreateShuffleVector(T0, T2, {2, 3, 6, 7},
+                                                        "trn.row1");
+          Value *R2 = State.Builder.CreateShuffleVector(T1, T3, {0, 1, 4, 5},
+                                                        "trn.row2");
+          Value *R3 = State.Builder.CreateShuffleVector(T1, T3, {2, 3, 6, 7},
+                                                        "trn.row3");
+          EmitSubStore(R0, 0, ChunkBase, ChunkAlign);
+          EmitSubStore(R1, 1, ChunkBase, ChunkAlign);
+          EmitSubStore(R2, 2, ChunkBase, ChunkAlign);
+          EmitSubStore(R3, 3, ChunkBase, ChunkAlign);
+        } else {
+          Value *V0 = StoredVecs[ChunkBase + 0];
+          Value *V1 = StoredVecs[ChunkBase + 1];
+          Value *R0 =
+              State.Builder.CreateShuffleVector(V0, V1, {0, 2}, "trn.row0");
+          Value *R1 =
+              State.Builder.CreateShuffleVector(V0, V1, {1, 3}, "trn.row1");
+          EmitSubStore(R0, 0, ChunkBase, ChunkAlign);
+          EmitSubStore(R1, 1, ChunkBase, ChunkAlign);
+        }
+      }
+      return;
+    }
+  }
+
   // Interleave all the smaller vectors into one wider vector.
   Value *IVec = interleaveVectors(State.Builder, StoredVecs, "interleaved.vec");
   Instruction *NewStoreInstr;

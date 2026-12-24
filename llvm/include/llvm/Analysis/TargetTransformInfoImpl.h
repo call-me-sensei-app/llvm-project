@@ -450,6 +450,12 @@ public:
     return false;
   }
 
+  virtual bool preferTransposedInterleavedStore(unsigned Factor,
+                                                ElementCount VF,
+                                                Type *ElemTy) const {
+    return false;
+  }
+
   virtual bool isLegalMaskedVectorHistogram(Type *AddrType,
                                             Type *DataType) const {
     return false;

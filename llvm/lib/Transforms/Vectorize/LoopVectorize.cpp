@@ -7496,7 +7496,11 @@ bool LoopVectorizePass::processLoop(Loop *L) {
 
   // Analyze interleaved memory accesses.
   if (UseInterleaved) {
-    IAI.analyzeInterleaving(useMaskedInterleavedAccesses(Opts, *TTI));
+    bool EnableExtendedStores = TTI->preferTransposedInterleavedStore(
+        16, ElementCount::getFixed(4),
+        Type::getFloatTy(L->getHeader()->getContext()));
+    IAI.analyzeInterleaving(useMaskedInterleavedAccesses(Opts, *TTI),
+                            EnableExtendedStores);
     // If the loop exits from a block other than the latch, the scalar
     // iteration reserved for the exit may leave the loop before reaching the
     // grouped accesses.
