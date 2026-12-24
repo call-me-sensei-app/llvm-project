@@ -2081,7 +2081,38 @@ void InlineCostCallAnalyzer::updateThreshold(CallBase &Call, Function &Callee) {
   // If there is only one call of the function, and it has internal linkage,
   // the cost of inlining it drops dramatically. It may seem odd to update
   // Cost in updateThreshold, but the bonus depends on the logic in this method.
-  if (isSoleCallToLocalFunction(Call, F)) {
+  //
+  // However, avoid applying LastCallToStaticBonus when the callee is called
+  // from a conditionally guarded (non-entry) block and calls back into a
+  // non-self-recursive caller that has other callers (e.g., container fast-path
+  // `insert` calling a rare `rehash`/`reserve` helper that calls `insert`).
+  // Force-inlining such a slow path turns `Caller` directly self-recursive,
+  // causing InlineCost to reject inlining `Caller` into all its call sites
+  // (`cost=never: recursive`) and polluting `Caller`'s hot prologue/register
+  // allocation with cold allocation/EH code.
+  auto IntroducesSelfRecursionFromGuardedCall = [&]() -> bool {
+    if (Caller->hasMinSize() || Call.getParent() == &Caller->getEntryBlock())
+      return false;
+    bool CalleeCallsCaller = false;
+    bool CallerHasOtherUser = false;
+    for (const User *U : Caller->users()) {
+      if (const auto *CB = dyn_cast<CallBase>(U)) {
+        const Function *UserFn = CB->getFunction();
+        if (UserFn == Caller)
+          return false; // Caller is already directly self-recursive.
+        if (UserFn == &F)
+          CalleeCallsCaller = true;
+        else
+          CallerHasOtherUser = true;
+      } else {
+        CallerHasOtherUser = true;
+      }
+    }
+    return CalleeCallsCaller && CallerHasOtherUser;
+  };
+
+  if (isSoleCallToLocalFunction(Call, F) &&
+      !IntroducesSelfRecursionFromGuardedCall()) {
     addCost(-LastCallToStaticBonus);
     StaticBonusApplied = LastCallToStaticBonus;
   }
