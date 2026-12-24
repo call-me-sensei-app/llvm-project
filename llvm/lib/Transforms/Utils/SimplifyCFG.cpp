@@ -8745,13 +8745,29 @@ bool SimplifyCFGOpt::foldTwoArmDiamondStores(CondBrInst *BI,
   if (SuccBB != FBr->getSuccessor() || SuccBB == BB || SuccBB == TBB ||
       SuccBB == FBB)
     return false;
+  // Preserve loop metadata when both arms are latches of the same loop.
+  MDNode *LoopID = TBr->getMetadata(LLVMContext::MD_loop);
+  if (LoopID != FBr->getMetadata(LLVMContext::MD_loop))
+    return false;
   // Simple 2-predecessor diamonds are already handled by
   // sinkCommonCodeFromPredecessors + FoldTwoEntryPHINode. Focus on
   // multi-predecessor joins (e.g. loop latches) where sinking stops.
   if (!SuccBB->hasNPredecessorsOrMore(3))
     return false;
-  if (llvm::is_contained(predecessors(SuccBB), BB))
-    return false;
+
+  // Do not turn predictable branches (e.g. PGO-skewed) into selects unless
+  // explicitly marked !unpredictable.
+  if (!BI->getMetadata(LLVMContext::MD_unpredictable)) {
+    uint64_t TWeight, FWeight;
+    if (extractBranchWeights(*BI, TWeight, FWeight) &&
+        (TWeight + FWeight) != 0) {
+      BranchProbability BITrueProb =
+          BranchProbability::getBranchProbability(TWeight, TWeight + FWeight);
+      BranchProbability Likely = TTI.getPredictableBranchThreshold();
+      if (BITrueProb >= Likely || BITrueProb.getCompl() >= Likely)
+        return false;
+    }
+  }
 
   SmallVector<StoreInst *, 4> TStores, FStores;
   constexpr unsigned MaxDiamondStores = 4;
@@ -8810,7 +8826,7 @@ bool SimplifyCFGOpt::foldTwoArmDiamondStores(CondBrInst *BI,
     DebugLoc MergedDL =
         DebugLoc::getMergedLocation(ST->getDebugLoc(), SF->getDebugLoc());
     Builder.SetCurrentDebugLocation(MergedDL);
-    Value *Val = (VT == VF) ? VT : Builder.CreateSelect(Cond, VT, VF);
+    Value *Val = (VT == VF) ? VT : Builder.CreateSelect(Cond, VT, VF, "", BI);
     StoreInst *NewS = Builder.CreateAlignedStore(
         Val, ST->getPointerOperand(), std::min(ST->getAlign(), SF->getAlign()));
     combineMetadataForCSE(ST, SF, /*DoesKMove=*/true);
@@ -8822,14 +8838,20 @@ bool SimplifyCFGOpt::foldTwoArmDiamondStores(CondBrInst *BI,
   for (PHINode &PN : SuccBB->phis()) {
     Value *VT = PN.getIncomingValueForBlock(TBB);
     Value *VF = PN.getIncomingValueForBlock(FBB);
-    Value *Merged = (VT == VF) ? VT : Builder.CreateSelect(Cond, VT, VF);
+    Value *Merged = (VT == VF)
+                        ? VT
+                        : Builder.CreateSelectFMF(
+                              Cond, VT, VF,
+                              isa<FPMathOperator>(PN) ? &PN : nullptr, "", BI);
     int IdxT = PN.getBasicBlockIndex(TBB);
     PN.setIncomingBlock(IdxT, BB);
     PN.setIncomingValue(IdxT, Merged);
     PN.removeIncomingValue(FBB, /*DeletePHIIfEmpty=*/false);
   }
 
-  Builder.CreateBr(SuccBB);
+  UncondBrInst *NewBr = Builder.CreateBr(SuccBB);
+  if (LoopID)
+    NewBr->setMetadata(LLVMContext::MD_loop, LoopID);
   BI->eraseFromParent();
 
   // Leave TBB and FBB empty and unreachable so SimplifyCFG's main loop reaps

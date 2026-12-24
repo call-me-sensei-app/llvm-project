@@ -2095,8 +2095,9 @@ void InlineCostCallAnalyzer::updateThreshold(CallBase &Call, Function &Callee) {
       return false;
     bool CalleeCallsCaller = false;
     bool CallerHasOtherUser = false;
-    for (const User *U : Caller->users()) {
-      if (const auto *CB = dyn_cast<CallBase>(U)) {
+    for (const Use &U : Caller->uses()) {
+      if (const auto *CB = dyn_cast<CallBase>(U.getUser());
+          CB && CB->isCallee(&U)) {
         const Function *UserFn = CB->getFunction();
         if (UserFn == Caller)
           return false; // Caller is already directly self-recursive.

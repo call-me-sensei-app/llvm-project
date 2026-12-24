@@ -94,3 +94,40 @@ do_call:
 exit:
   ret void
 }
+
+; Passing the caller as a callback argument (not calling it as callee) does not
+; introduce direct self-recursion, so LastCallToStaticBonus still applies.
+declare void @register_cb(ptr)
+
+define internal void @cb_helper(ptr %p, i32 %n) {
+entry:
+  call void @register_cb(ptr @cb_caller)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  call void @ext(i32 %n)
+  store i32 %n, ptr %p, align 4
+  ret void
+}
+
+; CHECK-LABEL: define void @cb_caller(
+; CHECK-NOT: call void @cb_helper(
+; CHECK: call void @register_cb(ptr @cb_caller)
+define void @cb_caller(ptr %p, i32 %n) {
+entry:
+  %c = icmp sgt i32 %n, 0
+  br i1 %c, label %do_call, label %exit
+
+do_call:
+  call void @cb_helper(ptr %p, i32 %n)
+  br label %exit
+
+exit:
+  ret void
+}
