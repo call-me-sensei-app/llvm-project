@@ -900,6 +900,85 @@ exit:
   ret i64 %res
 }
 
+; Positive test 9: Function with >4 loops forces LI.getLoopsInPreorder()'s
+; SmallVector<Loop *, 4> onto the heap; ensure EnqueueCandidates materializes
+; the vector before iterating with llvm::reverse (no dangling temporary UAF).
+; CHECK-LABEL: define i64 @many_loops_exceeds_smallvector_inline(
+; CHECK: header6.outer.hdr:
+; CHECK:   %val6 = load i64, ptr %inv_ptr
+define i64 @many_loops_exceeds_smallvector_inline(ptr %inv_ptr, ptr %out_vec, i64 %n) {
+entry:
+  br label %l1
+
+l1:
+  %i1 = phi i64 [ 0, %entry ], [ %i1.n, %l1 ]
+  %i1.n = add nuw i64 %i1, 1
+  %c1 = icmp eq i64 %i1.n, %n
+  br i1 %c1, label %l2.pre, label %l1
+
+l2.pre:
+  br label %l2
+
+l2:
+  %i2 = phi i64 [ 0, %l2.pre ], [ %i2.n, %l2 ]
+  %i2.n = add nuw i64 %i2, 1
+  %c2 = icmp eq i64 %i2.n, %n
+  br i1 %c2, label %l3.pre, label %l2
+
+l3.pre:
+  br label %l3
+
+l3:
+  %i3 = phi i64 [ 0, %l3.pre ], [ %i3.n, %l3 ]
+  %i3.n = add nuw i64 %i3, 1
+  %c3 = icmp eq i64 %i3.n, %n
+  br i1 %c3, label %l4.pre, label %l3
+
+l4.pre:
+  br label %l4
+
+l4:
+  %i4 = phi i64 [ 0, %l4.pre ], [ %i4.n, %l4 ]
+  %i4.n = add nuw i64 %i4, 1
+  %c4 = icmp eq i64 %i4.n, %n
+  br i1 %c4, label %l5.pre, label %l4
+
+l5.pre:
+  br label %l5
+
+l5:
+  %i5 = phi i64 [ 0, %l5.pre ], [ %i5.n, %l5 ]
+  %i5.n = add nuw i64 %i5, 1
+  %c5 = icmp eq i64 %i5.n, %n
+  br i1 %c5, label %l6.pre, label %l5
+
+l6.pre:
+  br label %header6
+
+header6:
+  %i6 = phi i64 [ 0, %l6.pre ], [ %i6.n, %latch6 ]
+  %sum6 = phi i64 [ 0, %l6.pre ], [ %sum6.n, %latch6 ]
+  %val6 = load i64, ptr %inv_ptr, align 8
+  %sum6.1 = add i64 %sum6, %val6
+  %cond6 = icmp eq i64 %i6, 777
+  br i1 %cond6, label %cold6, label %latch6, !prof !0
+
+cold6:
+  %i6.32 = trunc i64 %i6 to i32
+  call void @cold_grow(ptr %out_vec, i32 %i6.32)
+  br label %latch6
+
+latch6:
+  %sum6.n = phi i64 [ %sum6.1, %header6 ], [ %sum6.1, %cold6 ]
+  %i6.n = add nuw i64 %i6, 1
+  %done6 = icmp eq i64 %i6.n, %n
+  br i1 %done6, label %exit6, label %header6
+
+exit6:
+  %res6 = phi i64 [ %sum6.n, %latch6 ]
+  ret i64 %res6
+}
+
 ; CHECK-DAG: ![[PROF_HDR]] = !{!"branch_weights", i32 5000, i32 1}
 ; CHECK-DAG: ![[PROF_LATCH]] = !{!"branch_weights", i32 900, i32 10}
 ; CHECK-DAG: ![[PROF_CHECK]] = !{!"branch_weights", i32 1000, i32 1}

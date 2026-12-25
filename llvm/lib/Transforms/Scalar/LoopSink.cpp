@@ -33,6 +33,7 @@
 #include "llvm/Transforms/Scalar/LoopSink.h"
 #include "ScalarOptions.h"
 #include "llvm/ADT/SetOperations.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -854,7 +855,8 @@ static bool splitColdCallLoopsAndHoist(Function &F, LoopInfo &LI,
   SmallPtrSet<BasicBlock *, 8> ProcessedHeaders;
   auto EnqueueCandidates = [&]() {
     CandidateLoops.clear();
-    for (Loop *L : llvm::reverse(LI.getLoopsInPreorder()))
+    SmallVector<Loop *, 4> PreorderLoops = LI.getLoopsInPreorder();
+    for (Loop *L : llvm::reverse(PreorderLoops))
       if (L->isInnermost() && !ProcessedHeaders.contains(L->getHeader()))
         CandidateLoops.push_back(L);
   };
