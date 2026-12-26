@@ -2311,7 +2311,11 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
   // All name-based symbol lookups are finished (except entry symbol resolution
   // when writing the ELF header). Cache entrySym and free sharded DenseMaps
   // before symTab finalization and streaming output writing.
-  if (!ctx.script->hasSectionsCommand && !ctx.in.armCmseSGSection) {
+  bool hasSplitStack = llvm::any_of(ctx.objectFiles, [](ELFFileBase *f) {
+    return cast<ObjFile<ELFT>>(f)->splitStack;
+  });
+  if (!ctx.script->hasSectionsCommand && !ctx.in.armCmseSGSection &&
+      !hasSplitStack) {
     cachedEntrySym = ctx.symtab->find(ctx.arg.entry);
     hasCachedEntrySym = true;
     ctx.symtab->releaseLookupMaps();
@@ -3366,7 +3370,7 @@ template <class ELFT> bool Writer<ELFT>::writeOutputStreaming() {
     writePhdrs<ELFT>(ctx, hdrBuf.data() + sizeof(Elf_Ehdr));
     auto *eHdr = reinterpret_cast<Elf_Ehdr *>(hdrBuf.data());
     eHdr->e_type = getELFType(ctx);
-    eHdr->e_entry = getEntryAddr(ctx);
+    eHdr->e_entry = getEntryAddr(ctx, cachedEntrySym, hasCachedEntrySym);
 
     if (ctx.in.shStrTab) {
       eHdr->e_shoff = sectionHeaderOff;
