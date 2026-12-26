@@ -32358,9 +32358,21 @@ public:
   /// Return the stride of the context
   unsigned getStride() const { return Stride; }
   /// Mark a sub-range as vectorized externally (e.g. 3+3 split).
+  /// Unlike markRangeVectorized(), do not mark neighboring lanes as
+  /// LocallyUnvectorizable based on MinVF: when MinVF >= 4 on a 6-store chain,
+  /// marking [0, 3) would otherwise overwrite RangeSizes[3..5].first with
+  /// LocallyUnvectorizable (UINT_MAX), causing the subsequent [3, 6) mark to
+  /// index RangeSizesByIdx[UINT_MAX] and segfault.
   void markSliceVectorized(unsigned StartIdx, unsigned Length) {
-    unsigned Dummy1 = 0, Dummy2 = End;
-    markRangeVectorized(StartIdx, Length, Dummy1, Dummy2);
+    if (StartIdx + Length > RangeSizes.size())
+      return;
+    for (SizePair &P : RangeSizes.slice(StartIdx, Length)) {
+      if (P.first != LocallyUnvectorizable)
+        RangeSizesByIdx[P.first] = 0;
+      P.second = 0;
+    }
+    while (End > 0 && isVectorized(RangeSizes[End - 1]))
+      --End;
   }
   /// Attempt to vectorize Operands for the given VF
   /// Returns false if no more attempts should be made for the context
@@ -33054,6 +33066,8 @@ bool SLPVectorizerPass::vectorizeStores(
         R.reorderTopToBottom();
         R.reorderBottomToTop();
       }
+      if (R.isTryingRuntimeAliasChecks())
+        R.captureRuntimeCheckBodySnapshot();
       R.transformNodes();
       if (RequireDeepTree && R.getTreeSizeExcludingGathers() < 3)
         return InstructionCost::getInvalid();
@@ -33076,7 +33090,10 @@ bool SLPVectorizerPass::vectorizeStores(
       if (!FirstSI || !FirstSI->getValueOperand()->getType()->isFloatingPointTy())
         continue;
       ArrayRef<Value *> Ops = CtxPtr->getOperands();
-      if (any_of(Ops, [&](Value *V) { return VectorizedStores.contains(V); }))
+      if (any_of(Ops, [&](Value *V) {
+            return R.isDeleted(cast<Instruction>(V)) ||
+                   VectorizedStores.contains(V);
+          }))
         continue;
       InstructionCost Cost3a = PriceSlice(Ops.slice(0, 3), /*RequireDeepTree=*/true);
       if (!Cost3a.isValid() || Cost3a >= Thresh)
@@ -33101,14 +33118,19 @@ bool SLPVectorizerPass::vectorizeStores(
           ++NumStoreChains;
           NumVectorizedStores += 3;
         }
-        bool VecB = vectorizeStoreChain(Ops.slice(3, 3), R, 3, 3, SzB)
-                        .value_or(false);
-        if (VecB) {
-          VectorizedStores.insert_range(Ops.slice(3, 3));
-          CtxPtr->markSliceVectorized(3, 3);
-          Changed = true;
-          ++NumStoreChains;
-          NumVectorizedStores += 3;
+        if (none_of(Ops.slice(3, 3), [&](Value *V) {
+              return R.isDeleted(cast<Instruction>(V)) ||
+                     VectorizedStores.contains(V);
+            })) {
+          bool VecB = vectorizeStoreChain(Ops.slice(3, 3), R, 3, 3, SzB)
+                          .value_or(false);
+          if (VecB) {
+            VectorizedStores.insert_range(Ops.slice(3, 3));
+            CtxPtr->markSliceVectorized(3, 3);
+            Changed = true;
+            ++NumStoreChains;
+            NumVectorizedStores += 3;
+          }
         }
       }
     }
