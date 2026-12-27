@@ -54,3 +54,36 @@ entry:
   store float %smax2, ptr %p5, align 4
   ret void
 }
+
+define void @overlapping_store_chains(ptr %out, float %x, float %y, float %z) optsize {
+; CHECK-LABEL: @overlapping_store_chains(
+; CHECK: store <3 x float>
+; CHECK: store <3 x float>
+; CHECK: ret void
+entry:
+  %p5 = getelementptr float, ptr %out, i64 5
+  store float 0.0, ptr %p5, align 4
+  %c0 = fcmp ole float 0.0, %x
+  %s0 = select i1 %c0, float 0.0, float %x
+  store float %s0, ptr %out, align 4
+  %c1 = fcmp ole float 0.0, %y
+  %s1 = select i1 %c1, float 0.0, float %y
+  %p1 = getelementptr float, ptr %out, i64 1
+  store float %s1, ptr %p1, align 4
+  %c2 = fcmp ole float 0.0, %z
+  %s2 = select i1 %c2, float 0.0, float %z
+  %p2 = getelementptr float, ptr %out, i64 2
+  store float %s2, ptr %p2, align 4
+  %c3 = fcmp oge float 0.0, %x
+  %s3 = select i1 %c3, float 0.0, float %x
+  %p3 = getelementptr float, ptr %out, i64 3
+  store float %s3, ptr %p3, align 4
+  %c4 = fcmp oge float 0.0, %y
+  %s4 = select i1 %c4, float 0.0, float %y
+  %p4 = getelementptr float, ptr %out, i64 4
+  store float %s4, ptr %p4, align 4
+  %c5 = fcmp oge float 0.0, %z
+  %s5 = select i1 %c5, float 0.0, float %z
+  store float %s5, ptr %p5, align 4
+  ret void
+}
