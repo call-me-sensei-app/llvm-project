@@ -33086,14 +33086,14 @@ bool SLPVectorizerPass::vectorizeStores(
       if (CtxPtr->getStride() != 1 || CtxPtr->getOperands().size() != 6 ||
           CtxPtr->getMaxRegVF() != 4)
         continue;
-      auto *FirstSI = dyn_cast<StoreInst>(CtxPtr->getOperands().front());
-      if (!FirstSI || !FirstSI->getValueOperand()->getType()->isFloatingPointTy())
-        continue;
       ArrayRef<Value *> Ops = CtxPtr->getOperands();
       if (any_of(Ops, [&](Value *V) {
             return R.isDeleted(cast<Instruction>(V)) ||
                    VectorizedStores.contains(V);
           }))
+        continue;
+      auto *FirstSI = dyn_cast<StoreInst>(Ops.front());
+      if (!FirstSI || !FirstSI->getValueOperand()->getType()->isFloatingPointTy())
         continue;
       InstructionCost Cost3a = PriceSlice(Ops.slice(0, 3), /*RequireDeepTree=*/true);
       if (!Cost3a.isValid() || Cost3a >= Thresh)
